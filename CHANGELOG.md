@@ -7,6 +7,10 @@ Persistent installations update through their configured updater or an explicit 
 
 ## Unreleased
 
+### Fixed
+- Cap `tree-sitter-language-pack` below 2.0 in the `graph`, `graph-all`, `all` and `dev` extras: the 2.0.0 release
+  (2026-12) breaks the tree-sitter extraction tests, so installs that resolve fresh (`pip install -e .[dev]`) failed.
+
 ## v0.14.1 - 2026-11-06
 
 ### Fixed
