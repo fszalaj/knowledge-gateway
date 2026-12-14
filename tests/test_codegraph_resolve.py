@@ -210,3 +210,86 @@ def test_ts_cross_file_calls_follow_bindings_and_barrels(tmp_path):
     imp = _imports(data)
     assert ("module:src/lib/index.ts", "module:src/lib/pay.ts") in imp  # re-export is an import
     assert data["graph"]["calls_cross_file"] == len(calls)
+
+
+def test_python_bindings_follow_scope_and_shadowing(tmp_path):
+    _write(tmp_path / "s/a.py", "def f():\n    return 1\n")
+    _write(tmp_path / "s/b.py", "def f():\n    return 2\n")
+    _write(tmp_path / "s/fetch.py", "def fetch():\n    return 3\n")
+    _write(tmp_path / "s/run.py",
+           "from fetch import fetch\n"
+           "def one():\n    from a import f\n    f()\n"
+           "def two():\n    from b import f\n    f()\n"
+           "def three(fetch):\n    fetch()\n"
+           "def four():\n    fetch()\n")
+    calls = _calls(build_graph(tmp_path), "cross_file")
+    assert ("pyfunc:s/run.py:one", "pyfunc:s/a.py:f") in calls
+    assert ("pyfunc:s/run.py:two", "pyfunc:s/b.py:f") in calls
+    assert ("pyfunc:s/run.py:one", "pyfunc:s/b.py:f") not in calls
+    assert ("pyfunc:s/run.py:two", "pyfunc:s/a.py:f") not in calls
+    assert ("pyfunc:s/run.py:four", "pyfunc:s/fetch.py:fetch") in calls   # same-named module and function
+    assert not any(src == "pyfunc:s/run.py:three" for src, _ in calls)      # a parameter hides the import
+
+
+def test_ts_shadowing_namespaces_and_host_elements(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "lib.ts", "export function f() { return 1 }\nexport function g() { return 2 }\n")
+    _write(tmp_path / "page.tsx",
+           "import { f } from './lib'\n"
+           "import * as lib from './lib'\n"
+           "function g() { return 0 }\n"
+           "export function byParam(f: () => void) { f() }\n"
+           "export function byLocal() { const f = () => 0; f() }\n"
+           "export function viaNs() { lib.g(); return <div /> }\n")
+    data = build_graph(tmp_path)
+    cross = _calls(data, "cross_file")
+    every = _calls(data)
+    assert not any(s.startswith("tsx:page.tsx:byParam") for s, _ in cross)
+    assert not any(s.startswith("tsx:page.tsx:byLocal") and "lib.ts" in t for s, t in cross)
+    assert ("tsx:page.tsx:viaNs#L6", "typescript:lib.ts:g#L2") in cross
+    assert ("tsx:page.tsx:viaNs#L6", "tsx:page.tsx:g#L3") not in every   # ns.g() is not the local g
+    assert not any("div" in t for _, t in every)
+
+
+def test_ts_exports_are_real_exports(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "a.ts", "function helper() { return 1 }\nexport function pub() { return helper() }\n")
+    _write(tmp_path / "b.ts", "export function helper() { return 2 }\n")
+    _write(tmp_path / "c.ts", "export function dup() { return 3 }\n")
+    _write(tmp_path / "d.ts", "export function dup() { return 4 }\n")
+    _write(tmp_path / "barrel.ts", "export * from './a'\nexport * from './b'\nexport * from './c'\nexport * from './d'\n")
+    _write(tmp_path / "def.ts", "function impl() { return 5 }\nexport { impl as default }\n")
+    _write(tmp_path / "use.ts",
+           "import { helper, dup } from './barrel'\nimport Impl from './def'\n"
+           "export function run() { helper(); dup(); Impl() }\n")
+    cross = _calls(build_graph(tmp_path), "cross_file")
+    run = "typescript:use.ts:run#L3"
+    assert (run, "typescript:b.ts:helper#L1") in cross        # the exported helper, not a.ts's private one
+    assert (run, "typescript:a.ts:helper#L1") not in cross
+    assert not any(t.startswith(("typescript:c.ts:dup", "typescript:d.ts:dup")) for s, t in cross if s == run)
+    assert (run, "typescript:def.ts:impl#L1") in cross         # export { impl as default }
+
+
+def test_reexport_cycles_stay_linear(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    import time
+    n = 8
+    for i in range(n):
+        _write(tmp_path / f"m{i}.ts", "".join(f"export * from './m{j}'\n" for j in range(n) if j != i))
+    _write(tmp_path / "use.ts", "import { missing } from './m0'\nexport function run() { missing() }\n")
+    start = time.monotonic()
+    data = build_graph(tmp_path)
+    assert time.monotonic() - start < 10
+    assert not _calls(data, "cross_file")
+
+
+def test_barrel_round_trip_and_count(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "a.ts", "export function f() { return 1 }\nimport { f as g } from './index'\nexport function h() { g() }\n")
+    _write(tmp_path / "index.ts", "export * from './a'\n")
+    _write(tmp_path / "b.ts", "import { f } from './index'\nexport function k() { f() }\n")
+    data = build_graph(tmp_path)
+    cross = _calls(data, "cross_file")
+    assert ("typescript:a.ts:h#L3", "typescript:a.ts:f#L1") not in cross   # back into its own file
+    assert ("typescript:b.ts:k#L2", "typescript:a.ts:f#L1") in cross
+    assert data["graph"]["calls_cross_file"] == len(cross)

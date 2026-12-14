@@ -51,54 +51,69 @@ POST_MERGE_LINKS = (
 )
 
 
-_XREF_DEPTH = 6  # re-export hops followed through barrels before giving up
+class _ExportIndex:
+    """Which definition a name exported by a file means, across export lists and barrels.
 
+    Follows a file's own exports, its local export list (`export { a as b }`, `export default a`),
+    named re-exports and `export *`. A name reached through two `export *` sources is ambiguous
+    (as in ES modules) and resolves to nothing. Lookups are memoized and a re-export cycle ends
+    the search instead of repeating it.
+    """
 
-def _xref_lookup(xrefs: dict, rel: str, name: str, depth: int = 0):
-    """The def node id that `name` means when imported from file `rel`, following re-exports."""
-    x = xrefs.get(rel)
-    if x is None or depth > _XREF_DEPTH:
+    def __init__(self, xrefs: dict):
+        self.x = xrefs
+        self.memo: dict[tuple, object] = {}
+
+    def lookup(self, rel: str, name: str):
+        key = (rel, name)
+        if key not in self.memo:
+            # One visited set per query: every (file, name) is expanded at most once, so a
+            # re-export cycle or a dense web of `export *` stays linear in the files reached.
+            self.memo[key] = self._find(rel, name, set())
+        return self.memo[key]
+
+    def _find(self, rel: str, name: str, seen: set):
+        key = (rel, name)
+        if key in seen:
+            return None
+        seen.add(key)
+        x = self.x.get(rel)
+        if x is None:
+            return None
+        if name in x["exports"]:
+            return x["exports"][name]
+        if name in x["alias"]:
+            local = x["alias"][name]
+            if local in x["locals"]:
+                return x["locals"][local]
+            if local in x["imported"]:
+                return self._find(*x["imported"][local], seen)
+            return None
+        if name in x["reexp"]:
+            return self._find(*x["reexp"][name], seen)
+        if name != "default" and x["star"]:
+            found = {h for h in (self._find(t, name, seen) for t in x["star"]) if h}
+            return found.pop() if len(found) == 1 else None
         return None
-    if name == "default":
-        name = x.get("default") or ""
-        return x["top"].get(name) if name else None
-    if name in x["top"]:
-        return x["top"][name]
-    hop = x["reexp"].get(name)
-    if hop:
-        hit = _xref_lookup(xrefs, hop[0], hop[1], depth + 1)
-        if hit:
-            return hit
-    for target in x["star"]:
-        hit = _xref_lookup(xrefs, target, name, depth + 1)
-        if hit:
-            return hit
-    return None
 
 
 def link_cross_file_calls(xrefs: dict) -> list[dict]:
     """Cross-file `calls` edges (INFERRED): a call through an import binding (`f()` after
     `import { f } from './x'`, `ns.f()` after `import * as ns`, `<F/>`, Python `from x import f`
-    or `import x as m; m.f()`) lands on the def that the target file defines or re-exports.
-    Calls that reach nothing first-party (packages, dynamic dispatch) produce no edge."""
+    or `import x as m; m.f()`) lands on the def that the target file exports or re-exports.
+    Each pending call already names its target file, resolved in the caller's own scope. Calls
+    that reach nothing first-party, or that come back to the caller's own file, give no edge."""
+    index = _ExportIndex(xrefs)
     out: dict[tuple, dict] = {}
     for rel in sorted(xrefs):
-        x = xrefs[rel]
-        for caller, qual, name in x["pending"]:
-            if qual is None:
-                b = x["bind"].get(name)
-                if not b:
-                    continue
-                tgt = _xref_lookup(xrefs, b[0], b[1])
-                if tgt is None and b[1] == "default":  # `import Foo from './Foo'` convention
-                    tgt = _xref_lookup(xrefs, b[0], name)
-            else:
-                target_rel = x["ns"].get(qual)
-                tgt = _xref_lookup(xrefs, target_rel, name) if target_rel else None
+        for caller, target_rel, name, local in xrefs[rel]["pending"]:
+            tgt = index.lookup(target_rel, name)
+            if tgt is None and name == "default":  # `import Foo from './Foo'` naming convention
+                tgt = index.lookup(target_rel, local)
             if tgt and tgt != caller:
                 out.setdefault((caller, tgt), {"source": caller, "target": tgt, "relation": "calls",
                                                 "confidence": "INFERRED", "confidence_score": 0.75,
-                                                "scope": "cross_file"})
+                                                "scope": "cross_file", "_from": rel})
     return list(out.values())
 
 
@@ -228,10 +243,17 @@ def build_graph(root, languages: list[str] | None = None,
 
     # Cross-file calls: joins every file's import bindings to the defs other files expose.
     xrefs = {f["xref"]["rel"]: f["xref"] for f in fragments if f.get("xref")}
-    cross = [e for e in link_cross_file_calls(xrefs) if e["source"] in G and e["target"] in G]
-    for e in cross:
-        if not G.has_edge(e["source"], e["target"]):
-            _merge_edge(G, e)
+    n_cross = 0
+    for e in link_cross_file_calls(xrefs):
+        rel = e.pop("_from")
+        if e["source"] not in G or e["target"] not in G or G.nodes[e["target"]].get("source_file") == rel:
+            continue  # unknown end, or a barrel round trip back into the caller's own file
+        if G.has_edge(e["source"], e["target"]):
+            cur = G.edges[e["source"], e["target"]]
+            if "calls" in (cur.get("relations") or [cur.get("relation")]):
+                continue
+        _merge_edge(G, e)
+        n_cross += 1
 
     # Phase 3: post-merge links over the whole graph. INFERRED only, both ends must already be
     # nodes; a link whose hook raises is reported as -1 and contributes nothing.
@@ -253,7 +275,12 @@ def build_graph(root, languages: list[str] | None = None,
     communities: list = []
     if G.number_of_nodes():
         try:
-            communities = list(greedy_modularity_communities(G.to_undirected()))
+            # Communities come from the per-file structure (defines, imports, same-file calls):
+            # cross-file calls would add thousands of edges that triple the time of the greedy
+            # modularity pass on a large repository while mostly restating its import edges.
+            U = G.to_undirected()
+            U.remove_edges_from([(u, v) for u, v, d in G.edges(data=True) if d.get("scope") == "cross_file"])
+            communities = list(greedy_modularity_communities(U))
         except Exception:
             communities = []
         for cid, members in enumerate(communities):
@@ -272,7 +299,7 @@ def build_graph(root, languages: list[str] | None = None,
         # every post-merge link -> how many node pairs it joined (-1 = it raised, no edges)
         "links": dict(link_edges),
         # cross-file calls joined through import bindings (0 = none found)
-        "calls_cross_file": len(cross),
+        "calls_cross_file": n_cross,
         "communities": len(communities),
         "node_count": G.number_of_nodes(),
         "edge_count": G.number_of_edges(),

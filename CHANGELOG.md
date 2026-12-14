@@ -11,7 +11,12 @@ Persistent installations update through their configured updater or an explicit 
 - Cross-file `calls` edges (INFERRED, `scope: cross_file`): calls through JS/TS named, default and
   namespace imports, JSX elements and Python `from x import f` / `import x as m` bindings now reach
   the definition in the imported file, following `export { a } from` and `export * from` barrels.
-  Before, every graph held within-file calls only. `graph.calls_cross_file` reports the count.
+  A name resolves only through what the target file really exports (its export list, `export default`,
+  `export { f as default }`, named and `*` re-exports; a name reached through two `export *` sources is
+  ambiguous and gets no edge). Bindings follow scope: a function-local import, a parameter or a local
+  declaration wins over a module import, `ns.f()` never means a local `f`, and lowercase JSX host
+  elements are not calls. Before, every graph held within-file calls only. `graph.calls_cross_file`
+  reports the edges actually written; communities are still computed without them.
 - TS/JS re-exports (`export ... from`) are import edges.
 
 ### Changed

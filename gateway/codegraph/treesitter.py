@@ -310,17 +310,28 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     edges: list[dict] = []
     seen: set[str] = set()
     defs_by_name: dict[str, str] = {}
-    calls: list[tuple[str, str]] = []
+    calls: list[tuple] = []         # (caller, name, qualifier) for the within-file pass
     is_ts = lang in TS_LANGS
-    top: dict[str, str] = {}       # top-level def name -> id (what other files can import)
-    bind: dict[str, list] = {}     # local name -> [target rel, imported name]
-    ns: dict[str, str] = {}        # namespace import alias -> target rel
-    reexp: dict[str, list] = {}    # re-exported name -> [target rel, name there]
-    star: list[str] = []           # `export * from` targets
-    default = [None]               # name of the default-exported def
-    refs: list[list] = []          # [caller, qualifier, name] call sites for the cross-file join
+    top: dict[str, str] = {}        # top-level def name -> id
+    exports: dict[str, str] = {}    # exported name -> def id (`export function f`, `export default`)
+    alias: dict[str, str] = {}      # exported name -> local name (`export { a as b }`, `export default a`)
+    bind: dict[str, list] = {}      # imported local name -> [target rel, imported name]
+    ns: dict[str, str] = {}         # namespace import alias -> target rel
+    reexp: dict[str, list] = {}     # re-exported name -> [target rel, name there]
+    star: list[str] = []            # `export * from` targets
+    declared: dict[str, set] = {}   # container -> names declared inside it (params, locals)
+    refs: list[list] = []           # [caller, qualifier, name] call sites for the cross-file join
     mod = f"module:{rel}"
     nodes.append({"id": mod, "label": rel, "type": "module", "file_type": lang, "source_file": rel})
+
+    def export_of(n):
+        """The export_statement that exports def `n` directly, through `export const f = ...`."""
+        p = _parent(n)
+        for _ in range(3):
+            if p is None or _kind(p) not in ("variable_declarator", "lexical_declaration"):
+                break
+            p = _parent(p)
+        return p if p is not None and _kind(p) == "export_statement" else None
 
     def add_def(n, kind, container):
         nm = _hcl_name(n, src) if kind == "block" else _def_name(n, src)
@@ -337,9 +348,12 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             defs_by_name.setdefault(nm, nid)
             if container == mod:
                 top.setdefault(nm, nid)
-            if is_ts and _kind(_parent(n) or n) == "export_statement" and any(
-                    _kind(c) == "default" for c in _children(_parent(n))):
-                default[0] = nm
+            elif is_ts:
+                declared.setdefault(container, set()).add(nm)
+            exp = export_of(n) if is_ts and container == mod else None
+            if exp is not None:
+                is_default = any(_kind(c) == "default" for c in _children(exp))
+                exports.setdefault("default" if is_default else nm, nid)
         return nid
 
     stack = [(_root(tree), mod)]
@@ -394,31 +408,56 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                         if pair:
                             reexp[pair[1]] = [r, pair[0]]
             continue
+        elif is_ts and k == "export_statement":
+            # local export list (`export { a, b as c }`) and `export default name`
+            clause = next((c for c in _children(n) if _kind(c) == "export_clause"), None)
+            if clause is not None:
+                for sp in (x for x in _children(clause) if _kind(x) == "export_specifier"):
+                    pair = _spec_pairs(sp, src)
+                    if pair:
+                        alias[pair[1]] = pair[0]
+            elif any(_kind(c) == "default" for c in _children(n)):
+                ids = [x for x in _children(n) if _kind(x) == "identifier"]
+                if ids:
+                    alias["default"] = _clean(_text(ids[0], src))
+        elif is_ts and k == "variable_declarator" and container != mod:
+            nmf = _field(n, "name")
+            if nmf is not None and _kind(nmf) == "identifier":
+                declared.setdefault(container, set()).add(_clean(_text(nmf, src)))
+        elif is_ts and k in ("required_parameter", "optional_parameter"):
+            pat = _field(n, "pattern")
+            if pat is not None and _kind(pat) == "identifier":
+                declared.setdefault(container, set()).add(_clean(_text(pat, src)))
+        elif is_ts and k == "formal_parameters":
+            for c in _children(n):  # plain JS parameters are bare identifiers
+                if _kind(c) == "identifier":
+                    declared.setdefault(container, set()).add(_clean(_text(c, src)))
         elif k in _CALLS or (is_ts and k in _JSX):
             nm = _callee_name(n, src) if k in _CALLS else None
-            if nm:
-                calls.append((container, nm))
-            if is_ts:
-                ref = _call_ref(n, src)
-                if ref:
-                    q, rn = ref
-                    if q is None and k in _JSX:
-                        calls.append((container, rn))
-                    # kept unfiltered: the traversal is LIFO, so imports at the top of the file
-                    # are often read after the calls below them; filtered once the file is done
-                    refs.append([container, q, rn])
+            ref = _call_ref(n, src) if is_ts else None
+            if nm and k in _CALLS:
+                calls.append((container, nm, ref[0] if ref else None))
+            if ref:
+                q, rn = ref
+                # <div> and other lowercase JSX names are host elements, not components
+                if k in _JSX and q is None and rn[:1].islower():
+                    ref = None
+                elif k in _JSX and q is None:
+                    calls.append((container, rn, None))
+            if ref:
+                # kept unfiltered: the traversal is LIFO, so imports at the top of the file
+                # are often read after the calls below them; filtered once the file is done
+                refs.append([container, ref[0], ref[1]])
         for c in _children(n):
             stack.append((c, nxt))
 
-    if is_ts:  # `export default Foo` names an existing def
-        for c in _children(_root(tree)):
-            if _kind(c) == "export_statement" and any(_kind(x) == "default" for x in _children(c)):
-                ids = [x for x in _children(c) if _kind(x) == "identifier"]
-                if ids and default[0] is None:
-                    default[0] = _clean(_text(ids[0], src))
+    def hidden(caller, name):  # a parameter or local declaration of the calling def
+        return name in declared.get(caller, ())
 
-    for caller, nm in calls:  # resolve within-file calls only
-        if nm in bind:  # an imported name shadows a same-named local def elsewhere in the file
+    for caller, nm, q in calls:  # resolve within-file calls only
+        if q is not None and q in ns:  # `ns.f()` is the imported module's f, not a local one
+            continue
+        if q is None and (nm in bind or hidden(caller, nm)):
             continue
         tgt = defs_by_name.get(nm)
         if tgt and tgt != caller:
@@ -435,7 +474,12 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         uniq.append(e)
     frag = {"nodes": nodes, "edges": uniq}
     if is_ts:
-        pending = [r for r in refs if (r[1] is None and r[2] in bind) or (r[1] is not None and r[1] in ns)]
-        frag["xref"] = {"rel": rel, "top": top, "bind": bind, "ns": ns, "reexp": reexp,
-                        "star": star, "default": default[0], "pending": pending}
+        pending = []
+        for caller, q, name in refs:
+            if q is None and name in bind and not hidden(caller, name):
+                pending.append([caller, bind[name][0], bind[name][1], name])
+            elif q is not None and q in ns and not hidden(caller, q):
+                pending.append([caller, ns[q], name, name])
+        frag["xref"] = {"rel": rel, "exports": exports, "alias": alias, "locals": top,
+                        "imported": bind, "reexp": reexp, "star": star, "pending": pending}
     return frag
