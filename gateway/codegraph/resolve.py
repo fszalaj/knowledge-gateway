@@ -164,10 +164,10 @@ class ImportResolver:
             self._disk = (files, pyimport.all_dirs(files))
         return self._disk
 
-    def import_is_dynamic(self, importer_rel: str, fn=None) -> bool:
+    def import_is_dynamic(self, importer_rel: str, fn=None, run_known: bool = False) -> bool:
         """Whether the search path of an import in `importer_rel` (inside function `fn`) depends
         on run-time order that static analysis cannot see (`pyimport.import_is_dynamic`)."""
-        return pyimport.import_is_dynamic(self._ops.get(importer_rel, {}), fn)
+        return pyimport.import_is_dynamic(self._ops.get(importer_rel, {}), fn, run_known)
 
     def resolve_py_abs(self, dotted: str | None, importer_rel: str | None = None,
                        pos: tuple = pyimport.END, fn=None, run_at=None) -> str | None:
@@ -222,10 +222,17 @@ class ImportResolver:
             if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 names.add(st.name)
             elif isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                for t in (st.targets if isinstance(st, ast.Assign) else [st.target]):
-                    for n in ast.walk(t):
-                        if isinstance(n, ast.Name):
-                            names.add(n.id)
+                if isinstance(st, ast.AnnAssign) and st.value is None:
+                    continue  # `f: object` alone binds nothing
+                todo = list(st.targets if isinstance(st, ast.Assign) else [st.target])
+                while todo:  # names only: `obj.f = 1` and `d[f] = 1` bind no attribute f
+                    t = todo.pop()
+                    if isinstance(t, ast.Name):
+                        names.add(t.id)
+                    elif isinstance(t, (ast.Tuple, ast.List)):
+                        todo.extend(t.elts)
+                    elif isinstance(t, ast.Starred):
+                        todo.append(t.value)
             elif isinstance(st, ast.Import):
                 names.update(a.asname or a.name.split(".")[0] for a in st.names)
             elif isinstance(st, ast.ImportFrom):

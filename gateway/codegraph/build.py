@@ -54,60 +54,63 @@ POST_MERGE_LINKS = (
 
 _NOT_FOUND = None
 _AMBIGUOUS = object()
-_CLEAN = float("inf")
-_MAX_EXPORT_STEPS = 1_000_000  # per lookup; far above any real barrel graph
+_VALUE = object()  # exported, but not a function definition (a constant, a namespace object)
+_MAX_SCC_STEPS = 200_000  # path-dependent evaluation inside one strongly connected component
 
 
 class _ExportIndex:
     """Which definition a name exported by a file means, across export lists and barrels.
 
     Follows a file's own exports, its local export list (`export { a as b }`, `export default a`),
-    named re-exports and `export *`. A name that two `export *` sources provide differently is
-    ambiguous (as in ES modules), also through nested and cyclic barrels. `default` is never
-    reached through `export *`. Resolution is iterative (no recursion limit), memoized, and
-    independent of query order; a cycle of named re-exports defines nothing.
+    named re-exports and `export *`. A name that two `export *` sources provide differently
+    (two functions, or a function and a value) is ambiguous, as in ES modules, also through
+    nested and cyclic barrels. `default` is never reached through `export *`.
+
+    Each (file, name) key depends on a fixed list of other keys (`_succ`), so the dependency
+    graph is known before any answer. As in the ES ResolveExport algorithm a key met again on
+    the current path resolves to nothing for that path only. Outside cycles that never happens,
+    so answers are computed once per key over the strongly connected components in reverse
+    topological order; inside a cycle the answer for a key entered from outside the component is
+    path-independent and is computed by a bounded search of that component alone. Everything is
+    iterative and independent of query order.
     """
 
     def __init__(self, xrefs: dict):
         self.x = xrefs
-        self.memo: dict[tuple, object] = {}  # path-independent results
-        self.top: dict[tuple, object] = {}   # answers to top-level lookups
+        self.memo: dict[tuple, object] = {}
 
     def lookup(self, rel: str, name: str):
         hit = self._resolve((rel, name))
-        return None if hit is _AMBIGUOUS else hit
+        return None if hit is _AMBIGUOUS or hit is _VALUE else hit
 
     def _explicit(self, x: dict, name: str) -> bool:
         return (name in x["exports"] or name in x["alias"] or name in x["reexp"]
                 or name in x.get("declared", ()))
 
-    def _steps(self, key):
-        """A generator: yields the (file, name) keys it depends on, returns the answer.
-
-        A file's own exports and export list shadow `export *`. Through `export *` the name is
-        searched breadth-first over the star graph (each file once, so cycles are harmless),
-        stopping at files that provide it explicitly; one distinct definition among them is the
-        answer, two are ambiguous. The search does not depend on the order of earlier queries.
-        """
+    def _plan(self, key):
+        """(kind, payload): ("done", answer) when the key needs no other key, ("one", dep) when it
+        is another key's answer, ("star", deps) when it combines `export *` providers."""
         rel, name = key
         x = self.x.get(rel)
         if x is None:
-            return _NOT_FOUND
+            return ("done", _NOT_FOUND)
         if name in x["exports"]:
-            return x["exports"][name]
+            return ("done", x["exports"][name])
         if name in x["alias"]:
             local = x["alias"][name]
             if local in x["locals"]:
-                return x["locals"][local]
+                return ("done", x["locals"][local])
             if local in x["imported"]:
-                return (yield tuple(x["imported"][local]))
-            return _NOT_FOUND
+                return ("one", tuple(x["imported"][local]))
+            return ("done", _VALUE if local in x.get("values", ()) else _NOT_FOUND)
         if name in x["reexp"]:
-            return (yield tuple(x["reexp"][name]))
-        if name in x.get("declared", ()):  # exported here, but not a function: shadows `export *`
-            return _NOT_FOUND
+            return ("one", tuple(x["reexp"][name]))
+        if name in x.get("declared", ()):  # exported here, but not a function
+            return ("done", _VALUE)
         if name == "default" or not x["star"]:
-            return _NOT_FOUND
+            return ("done", _NOT_FOUND)
+        # through `export *`: breadth-first over the star graph (each file once) to the files
+        # that provide the name explicitly
         providers, seen, queue = [], {rel}, deque(x["star"])
         while queue:
             t = queue.popleft()
@@ -118,62 +121,113 @@ class _ExportIndex:
             if xt is None:
                 continue
             if self._explicit(xt, name):
-                providers.append(t)
+                providers.append((t, name))
             else:
                 queue.extend(xt["star"])
-        found = []
-        for t in providers:
-            found.append((yield (t, name)))
+        return ("star", providers)
+
+    @staticmethod
+    def _combine(plan, found: list):
+        kind, payload = plan
+        if kind == "done":
+            return payload
+        if kind == "one":
+            return found[0]
         if any(h is _AMBIGUOUS for h in found):
             return _AMBIGUOUS
-        hits = {h for h in found if h is not _NOT_FOUND}
-        if len(hits) > 1:
-            return _AMBIGUOUS
-        return hits.pop() if hits else _NOT_FOUND
+        hits = []
+        for h in found:
+            if h is not _NOT_FOUND and not any(h is k for k in hits):
+                hits.append(h)
+        return _AMBIGUOUS if len(hits) > 1 else (hits[0] if hits else _NOT_FOUND)
+
+    @staticmethod
+    def _deps(plan) -> list:
+        return [plan[1]] if plan[0] == "one" else (list(plan[1]) if plan[0] == "star" else [])
 
     def _resolve(self, key):
-        """Depth-first over `_steps`, without recursion. As in the ES ResolveExport algorithm a
-        key met again on the current path resolves to nothing for that path only, so a result
-        that depended on such a cut is path-dependent: it is kept just for this query. Only
-        results whose computation cut nothing are memoized; they are the same in every context
-        (a context key inside the subtree would have closed a cycle there too)."""
         if key in self.memo:
             return self.memo[key]
-        if key in self.top:
-            return self.top[key]
-        depth_of = {key: 0}
-        stack = [[key, self._steps(key), _CLEAN]]  # key, generator, shallowest cut depth below
-        sent, budget = None, _MAX_EXPORT_STEPS
-        while stack:
-            frame = stack[-1]
-            k, gen = frame[0], frame[1]
-            budget -= 1
-            if budget < 0:  # a pathological barrel web: give up deterministically
-                return self.top.setdefault(key, _NOT_FOUND)
-            try:
-                sub = gen.send(sent)
-            except StopIteration as stop:
-                depth_of.pop(k)
-                cut = frame[2]
-                if cut == _CLEAN:
-                    self.memo[k] = stop.value
-                stack.pop()
-                if stack:  # a cut anywhere below makes every frame above path-dependent too
-                    stack[-1][2] = min(stack[-1][2], cut)
-                sent = stop.value
-                if not stack:
-                    self.top[k] = stop.value
+        # Tarjan's algorithm, iterative, over the keys reachable from `key` that have no answer yet
+        plans: dict = {}
+        index: dict = {}
+        low: dict = {}
+        on_stack: set = set()
+        stack: list = []
+        sccs: list = []
+        counter = 0
+        work = [(key, 0)]
+        while work:
+            k, i = work.pop()
+            if i == 0:
+                plans[k] = self._plan(k)
+                index[k] = low[k] = counter
+                counter += 1
+                stack.append(k)
+                on_stack.add(k)
+            deps = [d for d in self._deps(plans[k]) if d not in self.memo]
+            if i < len(deps):
+                work.append((k, i + 1))
+                d = deps[i]
+                if d not in index:
+                    work.append((d, 0))
+                elif d in on_stack:
+                    low[k] = min(low[k], index[d])
                 continue
-            if sub in self.memo:
-                sent = self.memo[sub]
-            elif sub in depth_of:  # met again on this path: nothing, for this path only
-                frame[2] = min(frame[2], depth_of[sub])
-                sent = _NOT_FOUND
+            for d in deps:
+                if d in on_stack and d in low:
+                    low[k] = min(low[k], low[d])
+            if low[k] == index[k]:
+                comp = []
+                while True:
+                    m = stack.pop()
+                    on_stack.discard(m)
+                    comp.append(m)
+                    if m == k:
+                        break
+                sccs.append(comp)  # emitted dependencies first
+        for comp in sccs:
+            members = set(comp)
+            cyclic = len(comp) > 1 or any(d == comp[0] for d in self._deps(plans[comp[0]]))
+            if not cyclic:
+                k = comp[0]
+                self.memo[k] = self._combine(plans[k], [self.memo[d] for d in self._deps(plans[k])])
+                continue
+            for k in sorted(comp, key=repr):
+                self.memo[k] = self._within(k, members, plans)
+        return self.memo[key]
+
+    def _within(self, start, members: set, plans: dict):
+        """The answer for `start` entered from outside its cycle: a depth-first search of the
+        component in which a key met again on the path is nothing for that path only. Keys
+        outside the component already have answers. Bounded: a pathological component gives
+        nothing rather than an exponential search."""
+        budget = _MAX_SCC_STEPS
+        path = {start}
+        frames = [[start, self._deps(plans[start]), []]]
+        while frames:
+            budget -= 1
+            if budget < 0:
+                return _NOT_FOUND
+            k, deps, found = frames[-1]
+            if len(found) < len(deps):
+                d = deps[len(found)]
+                if d not in members:
+                    found.append(self.memo[d])
+                elif d in path:
+                    found.append(_NOT_FOUND)
+                else:
+                    path.add(d)
+                    frames.append([d, self._deps(plans[d]), []])
+                continue
+            value = self._combine(plans[k], found)
+            frames.pop()
+            path.discard(k)
+            if frames:
+                frames[-1][2].append(value)
             else:
-                depth_of[sub] = len(stack)
-                stack.append([sub, self._steps(sub), _CLEAN])
-                sent = None
-        return self.top[key]
+                return value
+        return _NOT_FOUND
 
 
 def link_cross_file_calls(xrefs: dict) -> list[dict]:

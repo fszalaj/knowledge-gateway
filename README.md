@@ -210,9 +210,19 @@ the importing file, decided statically:
   package's own attribute when its `__init__.py` binds `name`;
 - the repository root and `src/` come last, for code run as a module or through a test runner.
 
-Run-time order is not executed: an import whose search path depends on it (a file that edits
-`sys.path` conditionally, in a loop, in a function or with an unknown path, or an import inside a
-function of such a file) is resolved best effort and its edge carries `dynamic_path: true`.
+Run-time order is not executed, so this is a static model of CPython, not a guarantee. An import
+whose search path depends on run-time order (a file that edits `sys.path` conditionally, in a loop,
+in a function, with an unknown path or from a conditionally assigned name, or an import in a
+function defined before a module-level edit and not called from module code) is resolved best
+effort and its edge carries `dynamic_path: true`. Names follow source order within a scope (a call
+sees the binding above it; a nested function sees the module's binding when module code first calls
+it, or the module's last unconditional one; `g = f` aliases are followed).
+
+Not linked: calls through objects and instances (`obj.method()`, `this.x.f()` across files),
+dependency injection, callbacks passed as arguments, wrappers other than React `forwardRef`/`memo`,
+string-keyed registries and dynamic `import()`. Barrel lookups are computed once per (file, name)
+over the strongly connected components of the re-export graph; only a cycle is searched
+path by path, within that cycle alone (bounded).
 
 The dedicated passes store names and references, not values: variable, secret, header and
 body values are left out. Import specifiers are kept as written, so a URL import keeps its query

@@ -45,7 +45,19 @@ Persistent installations update through their configured updater or an explicit 
   match within the file.
 - Barrel resolution follows the ES `ResolveExport` cycle rule: a name met again on the current path
   resolves to nothing for that path only, so mixed `export *` / `export { f } from` cycles give the
-  same answer in every query order; only path-independent results are memoized.
+  same answer in every query order. Answers are computed once per key over strongly connected
+  components (linear outside cycles); an exported value that is not a function (`export const f = 1`,
+  `export * as f`) is ambiguous against a function of the same name through `export *`;
+  `export default function f` does not export `f`; `export const g = function f() {}` exports `g`.
+- TS/JS: `forwardRef`/`memo` components bind their variable; `f = () => ...` to a declared variable
+  binds it; `Class.staticMethod()` reaches the method of a class in the same file; the damaged-tree
+  fallback ignores reserved words.
+- Python: bindings follow source order within a scope, aliases `g = f` are followed, a nested function
+  sees the module binding in force when module code first calls it, the first load of a module in a
+  function that module code called earlier is the cached one, module-level `sys.path` edits run before
+  a function's own, a global changed before the call is the one used, class bodies keep their names,
+  an `except ... as f` name shadows inside lambdas and comprehensions of the handler too, local
+  variable annotations are not calls, and `f: object` alone in `__init__.py` binds no attribute.
 - `list_graphs` skips JSON in `.graph/` that is not a node-link graph (for example a manifest)
   instead of failing the whole listing.
 - Cap `tree-sitter-language-pack` below 2.0 in the `graph`, `graph-all`, `all` and `dev` extras: the 2.0.0 release

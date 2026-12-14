@@ -230,8 +230,8 @@ def test_python_sys_path_inserts_are_followed(tmp_path):
     edits = sys_path_ops(tree, "containers/transfer/job.py", files, all_dirs(files), complete=True)
     assert [(o[1], o[2], o[3]) for o in edits["ops"]] == [("insert", 0, ["containers/discovery"])]
     assert not edits["dynamic"]
-    assert sys_path_ops(_ast.parse((tmp_path / "scripts/escape.py").read_text()), "scripts/escape.py") \
-        == {"ops": [], "dynamic": True}
+    escape = sys_path_ops(_ast.parse((tmp_path / "scripts/escape.py").read_text()), "scripts/escape.py")
+    assert (escape["ops"], escape["dynamic"]) == ([], True)
     imp = _imports(build_graph(tmp_path))
     assert ("module:containers/transfer/job.py", "module:containers/discovery/disc.py") in imp
     assert ("module:scripts/alert.py", "module:modules/fn/alert_format.py") in imp
@@ -562,6 +562,34 @@ _CPYTHON_CASES = {
     "an insert earlier on the same line counts": (
         {"scripts/run.py": _LIB + "sys.path.insert(0, LIB); import h" + _SHOW.format("h")},
         ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+    "a first load in a function module code called wins over a later module import": (
+        {"scripts/run.py": _LIB + "def g():\n    import h\ng()\nsys.path.insert(0, LIB)\nfrom h import f" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+    "a first load in a called function wins in another function": (
+        {"scripts/run.py": _LIB + "def g():\n    import h\ndef q():\n    import h\n    return h\n"
+                                  "g()\nsys.path.insert(0, LIB)\nq()" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+    "a function's own insert runs after the module's": (
+        {"scripts/run.py": _LIB + "HERE = str(Path(__file__).resolve().parent)\n"
+                                  "def g():\n    sys.path.insert(0, LIB)\n    import h\n"
+                                  "sys.path.insert(0, HERE)\ng()" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+    "a global changed before the function is called": (
+        {"scripts/run.py": _LIB + "D = '/nowhere'\ndef g():\n    sys.path.insert(0, D)\n    import h\n"
+                                  "D = LIB\ng()" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+    "a class body keeps its names": (
+        {"scripts/run.py": _LIB + "D = LIB\nclass C:\n    D = '/nowhere'\nsys.path.insert(0, D)\nimport h"
+                           + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+    "an unexecuted branch does not rebind": (
+        {"scripts/run.py": _LIB + "D = LIB\nif False:\n    D = '/nowhere'\nsys.path.insert(0, D)\nimport h"
+                           + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+    "a call in a default value runs before a later insert": (
+        {"scripts/run.py": _LIB + "def g():\n    import h\n    return 1\ndef k(x=g()):\n    pass\n"
+                                  "sys.path.insert(0, LIB)" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
     "a relative import prefers the package": (
         {"app/__init__.py": "", "app/h.py": "f = 1\n", "app/h/__init__.py": "f = 1\n",
          "app/run.py": "import sys\nfrom .h import f" + _SHOW.format("app.h")},
@@ -695,3 +723,84 @@ def test_python_absolute_literal_path_is_known_not_dynamic(tmp_path):
     tree = _ast.parse("import sys\nsys.path.insert(0, '/usr/local/lib/alerts')\nimport fmt\n")
     edits = sys_path_ops(tree, "files/watch.py")
     assert not edits["dynamic"] and edits["ops"][0][3] == ["<outside the repository>"]
+
+
+def test_shared_barrel_levels_ending_in_a_cycle_stay_linear():
+    from gateway.codegraph.build import _ExportIndex
+    def x(exports=None, star=(), reexp=None):
+        return {"exports": exports or {}, "alias": {}, "locals": {}, "imported": {}, "reexp": reexp or {},
+                "star": list(star), "pending": []}
+    levels = 40  # each level doubles the paths: an exponential search would never finish
+    xrefs = {}
+    for i in range(levels):
+        xrefs[f"A{i}"] = x(star=[f"B{i}", f"C{i}"])
+        nxt = f"A{i + 1}" if i + 1 < levels else "E"
+        xrefs[f"B{i}"] = x(reexp={"f": [nxt, "f"]})
+        xrefs[f"C{i}"] = x(reexp={"f": [nxt, "f"]})
+    # the mixed cycle of the previous review at the end: E -> * (F, X), F -> { f } from E
+    xrefs["E"] = x(star=["F", "X"])
+    xrefs["F"] = x(reexp={"f": ["E", "f"]})
+    xrefs["X"] = x({"f": "id:X.f"})
+    assert _ExportIndex(xrefs).lookup("A0", "f") == "id:X.f"
+
+
+def test_value_exports_conflict_and_namespace_exports():
+    from gateway.codegraph.build import _ExportIndex
+    def x(exports=None, star=(), declared=()):
+        return {"exports": exports or {}, "alias": {}, "locals": {}, "imported": {}, "reexp": {},
+                "star": list(star), "declared": list(declared), "pending": []}
+    xrefs = {"F": x({"f": "id:F.f"}), "V": x(declared=["f"]),
+             "both": x(star=["F", "V"]), "ns": x(star=["F"], declared=["f"])}
+    idx = _ExportIndex(xrefs)
+    assert idx.lookup("both", "f") is None   # a function and a value: ambiguous
+    assert idx.lookup("ns", "f") is None     # `export * as f` is a namespace object
+
+
+def test_ts_wrapped_components_static_members_assignments_and_exports(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "ui.tsx",
+           "import { forwardRef } from 'react'\n"
+           "const Item = forwardRef((props, ref) => <li ref={ref} />)\n"
+           "export function List() { return <ul><Item /></ul> }\n"
+           "class Groups { static key(a) { return a } add(a) { return Groups.key(a) } }\n"
+           "let later\nlater = () => 1\nexport function useLater() { return later() }\n"
+           "const stop = subscribe(() => 1)\nexport function off() { return stop() }\n")
+    _write(tmp_path / "a.mjs", "export const g = function f() { return 42 }\n")
+    _write(tmp_path / "use.mjs", "import { g } from './a.mjs'\nexport function run() { return g() }\n")
+    _write(tmp_path / "d.ts", "export default function f() { return 1 }\nexport * from './x'\n")
+    _write(tmp_path / "x.ts", "export function f() { return 2 }\n")
+    _write(tmp_path / "use2.ts", "import { f } from './d'\nexport function go() { return f() }\n")
+    data = build_graph(tmp_path)
+    called = {(l["source"], l["target"]) for l in data["links"] if "calls" in (l.get("relations") or [l["relation"]])}
+    assert ("tsx:ui.tsx:List#L3", "tsx:ui.tsx:Item#L2") in called            # forwardRef component
+    assert any(s.startswith("tsx:ui.tsx:") and t.startswith("tsx:ui.tsx:key#") for s, t in called)
+    assert ("tsx:ui.tsx:useLater#L7", "tsx:ui.tsx:later#L6") in called       # assigned later
+    assert not any(s == "tsx:ui.tsx:off#L9" for s, _ in called)                # not the callback
+    cross = _calls(data, "cross_file")
+    assert ("javascript:use.mjs:run#L2", "javascript:a.mjs:f#L1") in cross     # exported as g
+    assert ("typescript:use2.ts:go#L2", "typescript:x.ts:f#L1") in cross       # named f is the star's
+
+
+def test_python_rebinding_order_handlers_annotations_and_package_attributes(tmp_path):
+    _write(tmp_path / "scripts/h.py", "def f():\n    return 'H'\n")
+    _write(tmp_path / "scripts/l.py", "def f():\n    return 'L'\ndef ann():\n    return int\n")
+    _write(tmp_path / "scripts/run.py",
+           "from h import f\nf()\nfrom l import f\nf()\n")                       # H, then L
+    _write(tmp_path / "scripts/lam.py", "from h import f\nf = lambda: 0\nf()\n")   # the lambda
+    _write(tmp_path / "scripts/opt.py",
+           "try:\n    from h import f\nexcept ImportError:\n    f = None\nf()\n")  # still the import
+    _write(tmp_path / "scripts/exc.py",
+           "from h import f\ntry:\n    pass\nexcept ValueError as f:\n    (lambda: f())()\n    [f() for i in [1]]\n")
+    _write(tmp_path / "scripts/loc.py", "from l import ann\ndef g():\n    x: ann() = 2\n    return x\n")
+    _write(tmp_path / "pkg/__init__.py", "f: object\n")
+    _write(tmp_path / "pkg/f.py", "")
+    _write(tmp_path / "scripts/usepkg.py", "from pkg import f\n")
+    data = build_graph(tmp_path)
+    cross = _calls(data, "cross_file")
+    assert ("module:scripts/run.py", "pyfunc:scripts/h.py:f") in cross
+    assert ("module:scripts/run.py", "pyfunc:scripts/l.py:f") in cross
+    assert not any(s == "module:scripts/lam.py" for s, _ in cross)
+    assert ("module:scripts/opt.py", "pyfunc:scripts/h.py:f") in cross
+    assert not any(s == "module:scripts/exc.py" for s, _ in cross)
+    assert not any(s.startswith("pyfunc:scripts/loc.py") for s, _ in cross)
+    assert ("module:scripts/usepkg.py", "module:pkg/f.py") in _imports(data)

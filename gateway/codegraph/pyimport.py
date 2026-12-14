@@ -124,39 +124,97 @@ def _function_of(tree) -> dict:
     return owner
 
 
+def _class_owned(tree) -> set:
+    """ids of the nodes a class body runs itself (not inside its methods)."""
+    out: set = set()
+    stack = [(tree, False)]
+    while stack:
+        n, in_class = stack.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            in_class = False
+        elif isinstance(n, ast.ClassDef):
+            in_class = True
+        for c in ast.iter_child_nodes(n):
+            if in_class:
+                out.add(id(c))
+            stack.append((c, in_class))
+    return out
+
+
+def first_calls(tree, fn_of: dict) -> dict:
+    """id of a top-level function -> position of its first call from module code (also from a
+    decorator, a default value or a class body, which run at import time)."""
+    by_name = {d.name: id(d) for d in tree.body if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    out: dict = {}
+    for st in tree.body:
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            a = st.args
+            roots, outer = [*st.decorator_list, *a.defaults, *[d for d in a.kw_defaults if d is not None]], id(st)
+        else:
+            roots, outer = [st], None
+        for r in roots:
+            for c in ast.walk(r):  # not inside a function or lambda of its own
+                if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and fn_of.get(id(c)) == outer \
+                        and c.func.id in by_name:
+                    at, fid = (c.lineno, c.col_offset), by_name[c.func.id]
+                    out[fid] = min(out.get(fid, at), at)
+    return out
+
+
 def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset(),
                  complete: bool = False) -> dict:
-    """How a file edits ``sys.path``: {"ops": [...], "dynamic": bool}.
+    """How a file edits ``sys.path``: {"ops": [...], "dynamic": bool, "defs": {...}, "calls": {...}}.
 
     Each op is (position, kind, index, dirs, function) in source order, `position` being
     (line, column), `function` the id of the function it runs in (None at module level). A path
-    expression is evaluated with the assignments made before it (the last one wins), and a
-    condition that tests a known path is decided on the repository's files. The file is
-    `dynamic` when an edit cannot be placed statically: one that is conditional or in a loop at
-    module level, one whose path is unknown or ambiguous, or one in a function.
+    expression is evaluated with the assignments that ran before it: module-level ones before
+    the edit, or for an edit in a function before that function's first call from module code;
+    the function's own ones before the edit; class bodies keep their names to themselves. A
+    condition that tests a known path is decided on the repository's files. The file is `dynamic`
+    when an edit cannot be placed statically: one that is conditional or in a loop, one whose
+    path is unknown, ambiguous or built from a conditionally assigned name, or one in a function.
+    `defs` maps each function to where it is defined, `calls` to its first call from module code.
     """
     fn_of = _function_of(tree)
-    module_stmt = {id(st) for st in tree.body}
+    in_class = _class_owned(tree)
+    calls = first_calls(tree, fn_of)
+    body_stmt = {id(st) for st in tree.body}
+    defs: dict = {}
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            defs[id(n)] = (n.lineno, n.col_offset)
+            if not isinstance(n, ast.Lambda):
+                body_stmt.update(id(st) for st in n.body)
     assigns = []
     for n in ast.walk(tree):
+        if id(n) in in_class:
+            continue
         targets = n.targets if isinstance(n, ast.Assign) else (
             [n.target] if isinstance(n, ast.AnnAssign) and n.value is not None else [])
         for t in targets:
             if isinstance(t, ast.Name):
-                assigns.append(((n.lineno, n.col_offset), t.id, n.value, fn_of.get(id(n))))
+                assigns.append(((n.lineno, n.col_offset), t.id, n.value, fn_of.get(id(n)), id(n) not in body_stmt))
     assigns.sort(key=lambda a: a[0])
 
-    def env_at(pos, fn) -> dict:
+    def env_at(pos, fn) -> tuple:
+        """(names -> values, names whose value depends on a branch) as an edit at `pos` sees them."""
+        module_until = pos if fn is None else calls.get(fn, END)
         env: dict = {}
-        for apos, name, value, afn in assigns:
-            if apos >= pos:
-                break
-            if afn is None or afn == fn:
-                try:
-                    env[name] = _path_values(value, rel, env, files, dirs, complete)
-                except RecursionError:
-                    env[name] = set()
-        return env
+        unsure: set = set()
+        for apos, name, value, afn, conditional in assigns:
+            if not ((afn is None and apos < module_until) or (afn is not None and afn == fn and apos < pos)):
+                continue
+            try:
+                got = _path_values(value, rel, env, files, dirs, complete)
+            except RecursionError:
+                got = set()
+            if conditional:  # may or may not have run
+                env[name] = set(env.get(name, ())) | got
+                unsure.add(name)
+            else:
+                env[name] = got
+                unsure.discard(name)
+        return env, unsure
 
     parent: dict = {}
     for n in ast.walk(tree):
@@ -184,21 +242,24 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
             index = None
         else:
             continue
+        env, unsure = env_at(pos, fn)
         try:
-            vals = sorted(_path_values(c.args[-1], rel, env_at(pos, fn), files, dirs, complete))
+            vals = sorted(_path_values(c.args[-1], rel, env, files, dirs, complete))
         except RecursionError:  # a pathological expression is simply not understood
             vals = []
+        if any(isinstance(x, ast.Name) and x.id in unsure for x in ast.walk(c.args[-1])):
+            dynamic = True
         stmt = c
         while id(stmt) in parent and not isinstance(stmt, ast.stmt):
             stmt = parent[id(stmt)]
         if not vals and isinstance(c.args[-1], ast.Constant) and isinstance(c.args[-1].value, str) \
                 and c.args[-1].value.startswith("/"):
             vals = [_OUTSIDE]  # a literal path outside the repository: known, holds no tracked file
-        if len(vals) != 1 or fn is not None or (fn is None and id(stmt) not in module_stmt):
+        if len(vals) != 1 or fn is not None or id(stmt) not in body_stmt or id(c) in in_class:
             dynamic = True
         if vals:
             ops.append((pos, c.func.attr, index, vals, fn))
-    return {"ops": sorted(ops, key=lambda o: o[0]), "dynamic": dynamic}
+    return {"ops": sorted(ops, key=lambda o: o[0]), "dynamic": dynamic, "defs": defs, "calls": calls}
 
 
 _ZIP, _STD, _DYNLOAD, _SITE = "<zip>", "<stdlib>", "<lib-dynload>", "<site-packages>"
@@ -218,9 +279,11 @@ def search_order(edits: dict, pos, fn, here: str, in_package: bool, run_at=None)
     if run_at is None:
         run_at = pos if fn is None else END
     path: list = [_SCRIPT, _ZIP, _STD, _DYNLOAD, _SITE]
-    for opos, kind, index, dirs, ofn in edits.get("ops", []):
-        if not ((ofn is None and opos < run_at) or (ofn is not None and ofn == fn and opos < pos)):
-            continue
+    ops = edits.get("ops", [])
+    ran = [o for o in ops if o[4] is None and o[0] < run_at]  # module code runs first
+    if fn is not None:
+        ran += [o for o in ops if o[4] == fn and o[0] < pos]
+    for opos, kind, index, dirs, ofn in ran:
         for d in dirs:
             if kind == "append":
                 path.append(d)
@@ -237,13 +300,16 @@ def search_order(edits: dict, pos, fn, here: str, in_package: bool, run_at=None)
     return out + [("", False), ("src", False)]
 
 
-def import_is_dynamic(edits: dict, fn) -> bool:
+def import_is_dynamic(edits: dict, fn, run_known: bool = False) -> bool:
     """Whether static analysis cannot be sure of the search path for an import in `fn`: the file
-    edits sys.path in a way that cannot be placed, or a function's import depends on when the
-    function is called relative to module-level edits."""
+    edits sys.path in a way that cannot be placed, or `fn` (whose first call is not known) is
+    defined before a module-level edit, so it may run before or after it."""
     if edits.get("dynamic"):
         return True
-    return fn is not None and bool(edits.get("ops"))
+    if fn is None or run_known:
+        return False
+    born = edits.get("defs", {}).get(fn, (0, 0))
+    return any(o[4] is None and o[0] > born for o in edits.get("ops", []))
 
 
 def find_module(dotted: str, order, files: set, dirs: set) -> str | None:

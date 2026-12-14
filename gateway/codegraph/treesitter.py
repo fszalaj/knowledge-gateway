@@ -196,6 +196,10 @@ def _def_name(n, src):
             pf = _field(p, fld)
             if pf:
                 return _clean(_text(pf, src))
+    if p is not None and _kind(p) == "arguments":  # `const F = forwardRef(() => ...)`
+        wrapped = _holder(n, src)[1]
+        if wrapped:
+            return wrapped
     if _kind(n) in _ANON:  # an anonymous function's first identifier is a parameter, not a name
         return None
     for c in _children(n):  # fallback: first identifier-ish child (named defs only)
@@ -306,13 +310,51 @@ _TS_BLOCKS = {"statement_block", "for_statement", "for_in_statement", "catch_cla
 
 
 _DEFAULTED = {"variable_declarator": ("name", "value"), "assignment_pattern": ("left", "right"),
+              "assignment_expression": ("left", "right"),
               "object_assignment_pattern": ("left", "right"), "required_parameter": ("pattern", "value"),
               "optional_parameter": ("pattern", "value")}
 
 
+_RESERVED = frozenset("break case catch class const continue debugger default delete do else export "
+                      "extends finally for function if import in instanceof new return super switch "
+                      "this throw try typeof var void while with yield let static await".split())
+_WRAP_CALLS = 2  # `memo(forwardRef(() => ...))`
+_WRAPPERS = frozenset({"forwardRef", "memo"})  # components: return the function they are given
+
+
+def _holder(n, src):
+    """(node, name) that gives function `n` a plain name: a declarator, parameter default or
+    assignment holding it as its value, or the declarator of up to two calls that wrap it
+    (`const F = memo(forwardRef(() => ...))`); else (None, None)."""
+    p = _parent(n)
+    if p is None:
+        return None, None
+    name = _bound_name(p, n, src)
+    if name:
+        return p, name
+    value, cur = n, p
+    for _ in range(_WRAP_CALLS):
+        if _kind(cur) != "arguments":
+            return None, None
+        call = _parent(cur)
+        if call is None or _kind(call) != "call_expression":
+            return None, None
+        callee = _field(call, "function")
+        last = _field(callee, "property") if callee is not None and _kind(callee) == "member_expression" else callee
+        if last is None or _clean(_text(last, src)) not in _WRAPPERS:
+            return None, None  # `const stop = subscribe(() => ...)` is not that function
+        value, cur = call, _parent(call)
+        if cur is None:
+            return None, None
+        if _kind(cur) == "variable_declarator":
+            name = _bound_name(cur, value, src)
+            return (cur, name) if name else (None, None)
+    return None, None
+
+
 def _bound_name(p, n, src):
-    """The plain name that `p` binds to the function `n` it holds as its value (`const f = n`,
-    a parameter default `f = n`), or None."""
+    """The plain name that `p` binds to the value `n` (`const f = n`, a parameter default
+    `f = n`, an assignment `f = n`), or None."""
     fields = _DEFAULTED.get(_kind(p))
     if not fields:
         return None
@@ -385,6 +427,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     reexp: dict[str, list] = {}     # re-exported name -> [target rel, name there]
     star: list[str] = []            # `export * from` targets
     declared: set = set()           # every name an export declaration exports, functions or not
+    assigned: list = []             # (scope, name, def id): `f = () => ...` to a declared variable
+    class_ids: set = set()
     # TS/JS lexical scopes: 0 is the module; every function, block, loop and catch opens one.
     # names maps a bound name to the def id it names, or _HIDDEN for any other binding.
     scopes: dict[int, dict] = {0: {"parent": None, "fn": True, "names": {}}}
@@ -421,19 +465,30 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             if is_ts:
                 # only declarations bind a name: `function f`, `class C`, `const f = () => ...`;
                 # a method or an object property's function (`{ f: () => ... }`) binds nothing
-                p = _parent(n)
-                bound = _bound_name(p, n, src) if p is not None else None
+                holder, bound = _holder(n, src)
                 if _kind(n) in _TS_DECLS:
                     scopes[scope]["names"][nm] = nid
-                elif bound and _kind(p) == "variable_declarator" and _span(p) in decl_scope:
-                    scopes[decl_scope[_span(p)]]["names"][bound] = nid
-                elif bound and _kind(p) != "variable_declarator":
+                elif bound and _kind(holder) == "variable_declarator" and _span(holder) in decl_scope:
+                    # `const f = () => ...`, also wrapped: `const F = forwardRef(() => ...)`
+                    scopes[decl_scope[_span(holder)]]["names"][bound] = nid
+                elif bound and _kind(holder) == "assignment_expression":
+                    assigned.append((scope, bound, nid))  # `f = () => ...` to an existing variable
+                elif bound and _kind(holder) != "variable_declarator":
                     # a default value: `function g(f = () => 1)`, `({ f = () => 1 } = {})`
                     scopes[scope]["names"][bound] = nid
-            exp = export_of(n) if is_ts and container == mod else None
+                if _kind(n) in _TS_CLASSES:
+                    class_ids.add(nid)
+            exp = None
+            if is_ts and container == mod:
+                holder, bound = _holder(n, src)
+                exp = export_of(n)
+                if exp is None and holder is not None and _kind(holder) == "variable_declarator":
+                    exp = export_of(holder)
             if exp is not None:
-                is_default = any(_kind(c) == "default" for c in _children(exp))
-                exports.setdefault("default" if is_default else nm, nid)
+                if any(_kind(c) == "default" for c in _children(exp)):
+                    exports.setdefault("default", nid)
+                else:  # the binding's name: `export const g = function f() {}` exports g
+                    exports.setdefault(bound or nm, nid)
         return nid
 
     def open_scope(parent: int, fn: bool) -> int:
@@ -503,10 +558,15 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             r = resolver.resolve_ts(rel, spec) if (resolver and spec) else None
             edges.append({"source": mod, "target": f"module:{r}" if r else f"extmodule:{spec}",
                           "relation": "imports", "confidence": "EXTRACTED"})
+            ns_exp = next((c for c in _children(n) if _kind(c) == "namespace_export"), None)
+            if ns_exp is not None:  # `export * as ns from`: one namespace object named ns
+                ids = [c for c in _children(ns_exp) if _kind(c) in ("identifier", "string")]
+                if ids:
+                    declared.add(_clean(_text(ids[-1], src)).strip("'\""))
             if r:
                 clause = next((c for c in _children(n) if _kind(c) == "export_clause"), None)
-                if any(_kind(c) == "namespace_export" for c in _children(n)):
-                    pass  # `export * as ns from`: one namespace object, no named exports
+                if ns_exp is not None:
+                    pass
                 elif clause is None:
                     star.append(r)
                 else:
@@ -519,6 +579,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             # local export list (`export { a, b as c }`) and `export default name`
             clause = next((c for c in _children(n) if _kind(c) == "export_clause"), None)
             decl = _field(n, "declaration")
+            if any(_kind(c) == "default" for c in _children(n)):
+                decl = None  # `export default function f`: exports `default`, not `f`
             if decl is not None:  # `export const a = 1, b`, `export var f`, `export function f`
                 if _kind(decl) in ("lexical_declaration", "variable_declaration"):
                     for d in (c for c in _children(decl) if _kind(c) == "variable_declarator"):
@@ -584,6 +646,12 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             sid = scopes[sid]["parent"]
         return _MISSING
 
+    for sid, nm, nid in assigned:  # the variable an assignment writes, wherever it is declared
+        while sid is not None and nm not in scopes[sid]["names"]:
+            sid = scopes[sid]["parent"]
+        if sid is not None and scopes[sid]["names"][nm] is _HIDDEN:
+            scopes[sid]["names"][nm] = nid
+
     broken = is_ts and _has_error(_root(tree))
     for caller, sid, nm, q in calls:  # resolve within-file calls only
         if not is_ts:
@@ -592,13 +660,17 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             tgt = defs_by_name.get(nm)
         elif q is None:
             v = look(sid, nm)
-            if v is _MISSING and broken and nm not in bind:
+            if v is _MISSING and broken and nm not in bind and nm not in _RESERVED:
                 # error recovery can nest a declaration under a scope that never closed: in a
                 # damaged tree a name unbound on the scope chain keeps the by-name match
                 v = defs_by_name.get(nm, _MISSING)
             tgt = v if isinstance(v, str) else None  # hidden, imported or unbound: not here
-        elif q in ns or look(sid, q) is not _MISSING:
-            continue  # `ns.f()` is the imported module's f, `obj.f()` a local object's
+        elif q in ns:
+            continue  # `ns.f()` is the imported module's f
+        elif look(sid, q) in class_ids:
+            tgt = defs_by_name.get(nm)  # a static member of a class in this file: `Groups.key()`
+        elif look(sid, q) is not _MISSING:
+            continue  # `obj.f()`: a method of a local object, not a function of this file
         else:
             tgt = defs_by_name.get(nm)  # `this.f()`, `Class.f()`
         if tgt and tgt != caller:
