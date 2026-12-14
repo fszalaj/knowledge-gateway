@@ -687,3 +687,11 @@ def test_ts_export_var_value_exports_and_property_names(tmp_path):
     assert ("typescript:use.ts:run#L3", "javascript:v.js:f#L1") in cross      # `export var`
     assert not any(t == "typescript:x.ts:g#L2" for _, t in cross)            # a value export shadows the star
     assert not any(t.endswith(":h#L3") for _, t in cross)                    # a property is no local
+
+
+def test_python_absolute_literal_path_is_known_not_dynamic(tmp_path):
+    from gateway.codegraph.pyimport import sys_path_ops
+    import ast as _ast
+    tree = _ast.parse("import sys\nsys.path.insert(0, '/usr/local/lib/alerts')\nimport fmt\n")
+    edits = sys_path_ops(tree, "files/watch.py")
+    assert not edits["dynamic"] and edits["ops"][0][3] == ["<outside the repository>"]

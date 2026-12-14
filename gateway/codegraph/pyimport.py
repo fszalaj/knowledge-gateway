@@ -21,6 +21,7 @@ import sys
 STDLIB = frozenset(getattr(sys, "stdlib_module_names", ()))
 _SCRIPT = "<script>"
 END = (1 << 30, 0)  # a position after every statement
+_OUTSIDE = "<outside the repository>"
 
 
 def _path_values(node, rel: str, env: dict, files: set = frozenset(), dirs: set = frozenset(),
@@ -190,6 +191,9 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
         stmt = c
         while id(stmt) in parent and not isinstance(stmt, ast.stmt):
             stmt = parent[id(stmt)]
+        if not vals and isinstance(c.args[-1], ast.Constant) and isinstance(c.args[-1].value, str) \
+                and c.args[-1].value.startswith("/"):
+            vals = [_OUTSIDE]  # a literal path outside the repository: known, holds no tracked file
         if len(vals) != 1 or fn is not None or (fn is None and id(stmt) not in module_stmt):
             dynamic = True
         if vals:
