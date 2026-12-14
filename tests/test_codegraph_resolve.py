@@ -219,16 +219,25 @@ def test_python_sys_path_inserts_are_followed(tmp_path):
     _write(tmp_path / "scripts/escape.py",
            "import sys\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).parents[5] / 'x'))\n")
     tree = _ast.parse((tmp_path / "containers/transfer/job.py").read_text())
-    ops = sys_path_ops(tree, "containers/transfer/job.py")
-    assert [(o[1], o[2], o[3]) for o in ops] == [("insert", 0, ["containers/discovery", "containers/transfer"])]
-    assert sys_path_ops(_ast.parse((tmp_path / "scripts/escape.py").read_text()), "scripts/escape.py") == []
+    # without the file list the condition is unknown: both arms, and the file is dynamic
+    edits = sys_path_ops(tree, "containers/transfer/job.py")
+    assert [(o[1], o[2], o[3]) for o in edits["ops"]] == [("insert", 0, ["containers/discovery", "containers/transfer"])]
+    assert edits["dynamic"]
+    # with the complete file list `(HERE / 'disc.py').is_file()` is decided: False here
+    files = {"containers/discovery/app.py", "containers/discovery/disc.py", "containers/transfer/app.py",
+             "containers/transfer/job.py"}
+    from gateway.codegraph.pyimport import all_dirs
+    edits = sys_path_ops(tree, "containers/transfer/job.py", files, all_dirs(files), complete=True)
+    assert [(o[1], o[2], o[3]) for o in edits["ops"]] == [("insert", 0, ["containers/discovery"])]
+    assert not edits["dynamic"]
+    assert sys_path_ops(_ast.parse((tmp_path / "scripts/escape.py").read_text()), "scripts/escape.py") \
+        == {"ops": [], "dynamic": True}
     imp = _imports(build_graph(tmp_path))
     assert ("module:containers/transfer/job.py", "module:containers/discovery/disc.py") in imp
     assert ("module:scripts/alert.py", "module:modules/fn/alert_format.py") in imp
     assert ("module:tools/bin/darken.py", "module:tools/gen/kit.py") in imp
-    # `app` is found in the transfer directory first (an inserted directory), exactly as Python would.
-    assert ("module:containers/transfer/job.py", "module:containers/transfer/app.py") in imp \
-        or ("module:containers/transfer/job.py", "module:containers/discovery/app.py") in imp
+    # the inserted directory is ahead of the script's own, exactly as Python searches it
+    assert ("module:containers/transfer/job.py", "module:containers/discovery/app.py") in imp
 
 
 def test_ts_cross_file_calls_follow_bindings_and_barrels(tmp_path):
@@ -515,3 +524,96 @@ def test_python_path_expression_depth_does_not_break_the_build(tmp_path):
     _write(tmp_path / "scripts/deep.py", f"import sys\nfrom pathlib import Path\nX = {deep}\nsys.path.insert(0, str(X))\n")
     _write(tmp_path / "scripts/ok.py", "def g():\n    return 1\n")
     assert build_graph(tmp_path)["nodes"]
+
+
+_LIB = "import sys\nfrom pathlib import Path\nLIB = str(Path(__file__).resolve().parents[1] / 'lib')\n"
+_SHOW = "\nprint(sys.modules[{0!r}].__file__)\n"
+# (files, entry argv, importer, module whose file CPython prints, file the graph must not pick)
+_CPYTHON_CASES = {
+    "negative insert lands behind the script": (
+        {"scripts/run.py": _LIB + "sys.path.insert(-1, LIB)\nimport h" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+    "a large insert index lands behind the standard library": (
+        {"scripts/run.py": _LIB + "sys.path.insert(999, LIB)\nimport json" + _SHOW.format("json"),
+         "lib/json.py": ""},
+        ["scripts/run.py"], "scripts/run.py", "json", "lib/json.py"),
+    "a module-level re-import is the cached module": (
+        {"scripts/run.py": _LIB + "import h\nsys.path.insert(0, LIB)\nfrom h import f" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+    "a deferred multi-name import is the cached module": (
+        {"scripts/run.py": _LIB + "import h\nsys.path.insert(0, LIB)\n"
+                                  "def g():\n    import h, os\n    return h\ng()" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+    "an insert in an uncalled function does not affect another function": (
+        {"scripts/run.py": _LIB + "def never():\n    sys.path.insert(0, LIB)\n"
+                                  "def g():\n    import h\ng()" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+    "a function called before the module insert does not see it": (
+        {"scripts/run.py": _LIB + "def g():\n    import h\ng()\nsys.path.insert(0, LIB)" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+    "a loaded package keeps its own submodules": (
+        {"scripts/run.py": _LIB + "import pk\nsys.path.insert(0, LIB)\nimport pk.sub" + _SHOW.format("pk.sub"),
+         "scripts/pk/__init__.py": "", "scripts/pk/sub.py": "f = 1\n",
+         "lib/pk/__init__.py": "", "lib/pk/sub.py": "f = 1\n"},
+        ["scripts/run.py"], "scripts/run.py", "pk.sub", "lib/pk/sub.py"),
+    "the last assignment before the insert wins": (
+        {"scripts/run.py": _LIB + "D = '/nowhere'\nD = LIB\nsys.path.insert(0, D)\nimport h" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+    "an insert earlier on the same line counts": (
+        {"scripts/run.py": _LIB + "sys.path.insert(0, LIB); import h" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+    "a relative import prefers the package": (
+        {"app/__init__.py": "", "app/h.py": "f = 1\n", "app/h/__init__.py": "f = 1\n",
+         "app/run.py": "import sys\nfrom .h import f" + _SHOW.format("app.h")},
+        ["-c", "import app.run"], "app/run.py", "app.h", "app/h.py"),
+    "a name the package binds is not its submodule": (
+        {"app/__init__.py": "sub = 1\n", "app/sub.py": "",
+         "app/run.py": "import sys\nfrom . import sub\nprint(sys.modules['app'].__file__)\n"},
+        ["-c", "import app.run"], "app/run.py", None, "app/sub.py"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_CPYTHON_CASES))
+def test_python_import_order_matches_cpython(tmp_path, case):
+    import subprocess as _sp, sys as _sys
+    files, argv, importer, _module, wrong = _CPYTHON_CASES[case]
+    base = {"scripts/h.py": "f = 1\n", "lib/h.py": "f = 1\n"}
+    for rel, text in {**base, **files}.items():
+        _write(tmp_path / rel, text)
+    out = _sp.run([_sys.executable, *argv], cwd=tmp_path, capture_output=True, text=True, check=True)
+    real = Path(out.stdout.strip().splitlines()[-1]).resolve()
+    inside = real.is_relative_to(tmp_path.resolve())  # else the standard library
+    real = real.relative_to(tmp_path.resolve()).as_posix() if inside else None
+    assert real != wrong
+    imp = _imports(build_graph(tmp_path))
+    if real:
+        assert (f"module:{importer}", f"module:{real}") in imp, (case, real)
+    assert (f"module:{importer}", f"module:{wrong}") not in imp, case
+
+
+def test_python_imports_with_run_time_paths_are_flagged(tmp_path):
+    _write(tmp_path / "scripts/h.py", "")
+    _write(tmp_path / "scripts/k.py", "")
+    _write(tmp_path / "scripts/run.py",
+           "import sys\nimport k\n"
+           "def setup(p):\n    sys.path.insert(0, p)\n"
+           "def g():\n    import h\n")
+    _write(tmp_path / "scripts/plain.py", "import k\n")
+    links = [l for l in build_graph(tmp_path)["links"] if l.get("relation") == "imports"]
+    flag = {(l["source"], l["target"]): l.get("dynamic_path", False) for l in links}
+    assert flag[("module:scripts/run.py", "module:scripts/h.py")] is True
+    assert flag[("module:scripts/run.py", "module:scripts/k.py")] is True   # the file edits sys.path at run time
+    assert flag[("module:scripts/plain.py", "module:scripts/k.py")] is False
+
+
+def test_python_handler_names_and_unevaluated_annotations(tmp_path):
+    _write(tmp_path / "scripts/lib.py", "def f():\n    return 1\ndef T():\n    return int\n")
+    _write(tmp_path / "scripts/run.py",
+           "from lib import f\n"
+           "try:\n    pass\nexcept ValueError as f:\n    f()\n")   # same scope as the import
+    _write(tmp_path / "scripts/lazy.py",
+           "from __future__ import annotations\nfrom lib import T\n"
+           "def g(x: T()) -> T():\n    y: T() = 1\n    return y\n")
+    cross = _calls(build_graph(tmp_path), "cross_file")
+    assert not any(s == "module:scripts/run.py" for s, _ in cross)
+    assert not any(s.startswith(("pyfunc:scripts/lazy.py", "module:scripts/lazy.py")) for s, _ in cross)

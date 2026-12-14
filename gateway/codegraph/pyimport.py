@@ -20,18 +20,24 @@ import sys
 
 STDLIB = frozenset(getattr(sys, "stdlib_module_names", ()))
 _SCRIPT = "<script>"
+END = (1 << 30, 0)  # a position after every statement
 
 
-def _path_values(node, rel: str, env: dict) -> set:
+def _path_values(node, rel: str, env: dict, files: set = frozenset(), dirs: set = frozenset(),
+                 complete: bool = False) -> set:
     """Repo-relative paths a simple path expression evaluates to (empty when unknown):
     ``__file__``, ``Path(...)``, ``.resolve()``/``.absolute()``, ``.parent``, ``.parents[N]``,
     ``/ 'literal'``, ``str()``/``os.fspath()``, ``os.path.dirname/join/abspath/realpath``,
-    assigned names and both arms of ``a if c else b``. Values leaving the repository are dropped."""
+    assigned names and ``a if c else b`` (one arm when `c` tests a known path, else both). Values
+    leaving the repository are dropped."""
     def ev(n) -> set:
         if isinstance(n, ast.Name):
             return {rel} if n.id == "__file__" else set(env.get(n.id, ()))
         if isinstance(n, ast.IfExp):
-            return ev(n.body) | ev(n.orelse)
+            decided = _exists_test(n.test, rel, env, files, dirs, complete)
+            if decided is None:
+                return ev(n.body) | ev(n.orelse)
+            return ev(n.body) if decided else ev(n.orelse)
         if isinstance(n, ast.Attribute):
             return {pp.dirname(v) for v in ev(n.value)} if n.attr == "parent" else set()
         if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Attribute) and n.value.attr == "parents":
@@ -74,79 +80,166 @@ def _path_values(node, rel: str, env: dict) -> set:
     return out
 
 
-def sys_path_ops(tree, rel: str) -> list[tuple]:
-    """``sys.path`` edits of a file in source order: (line, "insert"|"append", index, dirs,
-    at_module_level). Only edits whose path expression `_path_values` can evaluate count."""
-    env: dict = {}
-    for _ in range(2):  # a second pass picks up names assigned from later-defined names
-        for n in ast.walk(tree):
-            targets = n.targets if isinstance(n, ast.Assign) else (
-                [n.target] if isinstance(n, ast.AnnAssign) and n.value is not None else [])
-            for t in targets:
-                if isinstance(t, ast.Name):
-                    try:
-                        vals = _path_values(n.value, rel, env)
-                    except RecursionError:
-                        vals = set()
-                    if vals:
-                        env[t.id] = env.get(t.id, set()) | vals
-    nested: set[int] = set()
+def _is_path_edit(c) -> bool:
+    return (isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+            and c.func.attr in ("insert", "append") and isinstance(c.func.value, ast.Attribute)
+            and c.func.value.attr == "path" and isinstance(c.func.value.value, ast.Name)
+            and c.func.value.value.id == "sys")
+
+
+def _exists_test(test, rel: str, env: dict, files: set, dirs: set, complete: bool = False):
+    """True/False for a condition that is a file-system test of a known path
+    (`p.is_file()`, `p.exists()`, `p.is_dir()`, `os.path.isfile/exists/isdir(p)`), else None.
+    Without `complete` (files lists only some of the tree) a miss is unknown, not False."""
+    if not isinstance(test, ast.Call):
+        return None
+    f = test.func
+    if isinstance(f, ast.Attribute) and f.attr in ("is_file", "exists", "is_dir") and not test.args:
+        kind, target = f.attr, f.value
+    elif isinstance(f, ast.Attribute) and f.attr in ("isfile", "exists", "isdir") and len(test.args) == 1:
+        kind, target = {"isfile": "is_file", "exists": "exists", "isdir": "is_dir"}[f.attr], test.args[0]
+    else:
+        return None
+    vals = _path_values(target, rel, env, files, dirs, complete)
+    if len(vals) != 1:
+        return None
+    v = vals.pop()
+    is_file, is_dir = v in files, v == "" or v in dirs
+    hit = {"is_file": is_file, "is_dir": is_dir, "exists": is_file or is_dir}[kind]
+    return hit if hit or complete else None
+
+
+def _function_of(tree) -> dict:
+    """id(node) -> id of the innermost function or lambda that contains it (absent: module level)."""
+    owner: dict = {}
+    stack = [(tree, None)]
+    while stack:
+        n, fn = stack.pop()
+        inner = id(n) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) else fn
+        for c in ast.iter_child_nodes(n):
+            if fn is not None or inner is not None:
+                owner[id(c)] = inner
+            stack.append((c, inner))
+    return owner
+
+
+def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset(),
+                 complete: bool = False) -> dict:
+    """How a file edits ``sys.path``: {"ops": [...], "dynamic": bool}.
+
+    Each op is (position, kind, index, dirs, function) in source order, `position` being
+    (line, column), `function` the id of the function it runs in (None at module level). A path
+    expression is evaluated with the assignments made before it (the last one wins), and a
+    condition that tests a known path is decided on the repository's files. The file is
+    `dynamic` when an edit cannot be placed statically: one that is conditional or in a loop at
+    module level, one whose path is unknown or ambiguous, or one in a function.
+    """
+    fn_of = _function_of(tree)
+    module_stmt = {id(st) for st in tree.body}
+    assigns = []
     for n in ast.walk(tree):
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            nested.update(id(c) for c in ast.walk(n))
-    ops = []
+        targets = n.targets if isinstance(n, ast.Assign) else (
+            [n.target] if isinstance(n, ast.AnnAssign) and n.value is not None else [])
+        for t in targets:
+            if isinstance(t, ast.Name):
+                assigns.append(((n.lineno, n.col_offset), t.id, n.value, fn_of.get(id(n))))
+    assigns.sort(key=lambda a: a[0])
+
+    def env_at(pos, fn) -> dict:
+        env: dict = {}
+        for apos, name, value, afn in assigns:
+            if apos >= pos:
+                break
+            if afn is None or afn == fn:
+                try:
+                    env[name] = _path_values(value, rel, env, files, dirs, complete)
+                except RecursionError:
+                    env[name] = set()
+        return env
+
+    parent: dict = {}
+    for n in ast.walk(tree):
+        for c in ast.iter_child_nodes(n):
+            parent[id(c)] = n
+    ops, dynamic = [], False
     for c in ast.walk(tree):
-        if not (isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
-                and c.func.attr in ("insert", "append") and isinstance(c.func.value, ast.Attribute)
-                and c.func.value.attr == "path" and isinstance(c.func.value.value, ast.Name)
-                and c.func.value.value.id == "sys"):
+        if not _is_path_edit(c):
             continue
+        pos, fn = (c.lineno, c.col_offset), fn_of.get(id(c))
         if c.func.attr == "insert":
             if len(c.args) != 2:
+                dynamic = True
                 continue
             i = c.args[0]
-            if isinstance(i, ast.UnaryOp) and isinstance(i.op, ast.USub) and isinstance(i.operand, ast.Constant):
-                index = -i.operand.value if isinstance(i.operand.value, int) else 0
+            if isinstance(i, ast.UnaryOp) and isinstance(i.op, ast.USub) \
+                    and isinstance(i.operand, ast.Constant) and isinstance(i.operand.value, int):
+                index = -i.operand.value
+            elif isinstance(i, ast.Constant) and isinstance(i.value, int):
+                index = i.value
             else:
-                index = i.value if isinstance(i, ast.Constant) and isinstance(i.value, int) else 0
+                dynamic = True
+                continue
         elif len(c.args) == 1:
             index = None
         else:
             continue
         try:
-            dirs = sorted(_path_values(c.args[-1], rel, env))
+            vals = sorted(_path_values(c.args[-1], rel, env_at(pos, fn), files, dirs, complete))
         except RecursionError:  # a pathological expression is simply not understood
-            dirs = []
-        if dirs:
-            ops.append((c.lineno, c.func.attr, index, dirs, id(c) not in nested))
-    return sorted(ops, key=lambda o: o[0])
+            vals = []
+        stmt = c
+        while id(stmt) in parent and not isinstance(stmt, ast.stmt):
+            stmt = parent[id(stmt)]
+        if len(vals) != 1 or fn is not None or (fn is None and id(stmt) not in module_stmt):
+            dynamic = True
+        if vals:
+            ops.append((pos, c.func.attr, index, vals, fn))
+    return {"ops": sorted(ops, key=lambda o: o[0]), "dynamic": dynamic}
 
 
-def search_order(ops, line: int, deferred: bool, here: str, in_package: bool) -> list[tuple]:
-    """The entries an import on `line` searches, as (directory, ahead_of_stdlib) pairs. Edits made
-    before that line count; an import inside a function (`deferred`) also sees every module-level
-    edit, since the module has finished loading by the time the function runs."""
-    path: list[tuple] = [(_SCRIPT, True)]
-    for ln, kind, index, dirs, top in ops:
-        # a module-level import sees module-level edits made above it; an import inside a function
-        # runs later, after every module-level edit and the edits above it in its function
-        if not ((top and (ln < line or deferred)) or (not top and deferred and ln < line)):
+_ZIP, _STD, _DYNLOAD, _SITE = "<zip>", "<stdlib>", "<lib-dynload>", "<site-packages>"
+
+
+def search_order(edits: dict, pos, fn, here: str, in_package: bool, run_at=None) -> list[tuple]:
+    """The entries an import at `pos` searches, as (directory, ahead_of_stdlib) pairs.
+
+    The path starts as a script's does: its own directory, the standard library (zip, lib,
+    lib-dynload) and site-packages; `insert(i, d)` uses list semantics on that layout, so
+    `insert(1)` lands ahead of the standard library while `insert(-1)`, `insert(999)` and
+    `append` land behind it. A module-level import sees the module-level edits above it (an
+    earlier statement on the same line included). An import inside function `fn` runs after the
+    module has loaded (or, given `run_at`, when module code first calls it): it sees the
+    module-level edits before then and the edits above it in the same function; edits in other
+    functions are not assumed to have run."""
+    if run_at is None:
+        run_at = pos if fn is None else END
+    path: list = [_SCRIPT, _ZIP, _STD, _DYNLOAD, _SITE]
+    for opos, kind, index, dirs, ofn in edits.get("ops", []):
+        if not ((ofn is None and opos < run_at) or (ofn is not None and ofn == fn and opos < pos)):
             continue
         for d in dirs:
             if kind == "append":
-                path.append((d, False))
+                path.append(d)
             else:
-                # a small index stays ahead of the standard library entries that follow the script
-                i = index if index >= 0 else max(0, len(path) + index)
-                path.insert(min(i, len(path)), (d, True))
+                path.insert(index, d)  # list.insert clamps and counts negatives from the end
+    std = path.index(_STD)
     out = []
-    for d, ahead in path:
+    for i, d in enumerate(path):
         if d == _SCRIPT:
             if not in_package:
-                out.append((here, True))
-        else:
-            out.append((d, ahead))
+                out.append((here, i < std))
+        elif d not in (_ZIP, _STD, _DYNLOAD, _SITE):
+            out.append((d, i < std))
     return out + [("", False), ("src", False)]
+
+
+def import_is_dynamic(edits: dict, fn) -> bool:
+    """Whether static analysis cannot be sure of the search path for an import in `fn`: the file
+    edits sys.path in a way that cannot be placed, or a function's import depends on when the
+    function is called relative to module-level edits."""
+    if edits.get("dynamic"):
+        return True
+    return fn is not None and bool(edits.get("ops"))
 
 
 def find_module(dotted: str, order, files: set, dirs: set) -> str | None:
