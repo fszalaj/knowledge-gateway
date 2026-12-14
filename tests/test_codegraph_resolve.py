@@ -336,3 +336,76 @@ def test_barrel_round_trip_and_count(tmp_path):
     assert ("typescript:a.ts:h#L3", "typescript:a.ts:f#L1") not in cross   # back into its own file
     assert ("typescript:b.ts:k#L2", "typescript:a.ts:f#L1") in cross
     assert data["graph"]["calls_cross_file"] == len(cross)
+
+
+def test_python_nested_scopes_and_external_shadowing(tmp_path):
+    _write(tmp_path / "scripts/one.py", "def f():\n    return 1\n")
+    _write(tmp_path / "scripts/two.py", "def f():\n    return 2\n")
+    _write(tmp_path / "scripts/run.py",
+           "from one import f\n"
+           "def outer():\n"
+           "    def inner():\n        from two import f\n        return f()\n"
+           "    return f()\n"
+           "def ext():\n    from requests import f\n    return f()\n"
+           "def helper():\n    return 0\n"
+           "helper()\n")
+    data = build_graph(tmp_path)
+    cross = _calls(data, "cross_file")
+    assert ("pyfunc:scripts/run.py:outer", "pyfunc:scripts/one.py:f") in cross   # inner's import stays in inner
+    assert ("pyfunc:scripts/run.py:outer", "pyfunc:scripts/two.py:f") in cross   # inner's own call, owned by outer
+    assert not any(s == "pyfunc:scripts/run.py:ext" for s, _ in cross)           # external import hides one.f
+    edges = {(l["source"], l["target"]): l for l in data["links"]}
+    e = edges[("module:scripts/run.py", "pyfunc:scripts/run.py:helper")]
+    assert "calls" in (e.get("relations") or [e["relation"]])                    # module-level call kept
+
+
+def test_ts_parameters_patterns_blocks_and_nested_defs(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "lib.ts", "export function f() { return 1 }\nexport function g() { return 2 }\n"
+                                "export function h() { return 3 }\nexport function k() { return 4 }\n")
+    _write(tmp_path / "use.ts",
+           "import { f, g, h, k } from './lib'\n"
+           "export function arrow(xs) { return xs.map(f => f()) }\n"
+           "export function destructure({ g }, [h]) { g(); h() }\n"
+           "export function outer(k) {\n  function inner() { return k() }\n  return inner()\n}\n"
+           "export function block() { if (true) { const f = () => 0; f() } }\n"
+           "export function icuArgs(tree) {\n  function walk(n) { return n }\n  return walk(tree)\n}\n"
+           "export function real() { f(); g() }\n")
+    data = build_graph(tmp_path)
+    cross = _calls(data, "cross_file")
+    srcs = {s for s, _ in cross}
+    for fn in ("arrow", "destructure", "inner", "block"):
+        assert not any(s.startswith(f"typescript:use.ts:{fn}#") for s in srcs), fn
+    assert ("typescript:use.ts:real#L13", "typescript:lib.ts:f#L1") in cross
+    edges = {(l["source"], l["target"]): l for l in data["links"]}
+    e = edges[("typescript:use.ts:icuArgs#L9", "typescript:use.ts:walk#L10")]
+    assert "calls" in (e.get("relations") or [e["relation"]])                     # call beside defines
+    e = edges[("typescript:use.ts:outer#L4", "typescript:use.ts:inner#L5")]
+    assert "calls" in (e.get("relations") or [e["relation"]])
+
+
+def test_default_is_never_guessed_and_nested_star_ambiguity_propagates(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "Foo.ts", "export function Foo() { return 1 }\n")     # no default export
+    _write(tmp_path / "c.ts", "export function dup() { return 3 }\n")
+    _write(tmp_path / "d.ts", "export function dup() { return 4 }\n")
+    _write(tmp_path / "e.ts", "export function dup() { return 5 }\n")
+    _write(tmp_path / "inner.ts", "export * from './c'\nexport * from './d'\n")     # dup ambiguous here
+    _write(tmp_path / "outer.ts", "export * from './inner'\nexport * from './e'\n")
+    _write(tmp_path / "use.ts", "import Foo from './Foo'\nimport { dup } from './outer'\n"
+                                "export function run() { Foo(); dup() }\n")
+    cross = _calls(build_graph(tmp_path), "cross_file")
+    assert not any(s == "typescript:use.ts:run#L3" for s, _ in cross)
+
+
+def test_deep_reexport_chain_has_no_recursion_limit(tmp_path):
+    from gateway.codegraph.build import _ExportIndex
+    n = 5000
+    xrefs = {f"m{i}": {"exports": {}, "alias": {}, "locals": {}, "imported": {}, "reexp": {},
+                       "star": [f"m{(i + 1) % n}"], "pending": []} for i in range(n)}
+    xrefs["m4999"]["star"].append("leaf")
+    xrefs["leaf"] = {"exports": {"x": "id:x"}, "alias": {}, "locals": {}, "imported": {}, "reexp": {},
+                     "star": [], "pending": []}
+    idx = _ExportIndex(xrefs)
+    assert idx.lookup("m0", "x") == "id:x"
+    assert idx.lookup("m0", "missing") is None

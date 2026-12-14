@@ -51,13 +51,19 @@ POST_MERGE_LINKS = (
 )
 
 
+_NOT_FOUND = None
+_AMBIGUOUS = object()
+
+
 class _ExportIndex:
     """Which definition a name exported by a file means, across export lists and barrels.
 
     Follows a file's own exports, its local export list (`export { a as b }`, `export default a`),
-    named re-exports and `export *`. A name reached through two `export *` sources is ambiguous
-    (as in ES modules) and resolves to nothing. Lookups are memoized and a re-export cycle ends
-    the search instead of repeating it.
+    named re-exports and `export *`. A name that two `export *` sources provide differently is
+    ambiguous (as in ES modules), and that ambiguity propagates through enclosing `export *`
+    barrels instead of reading as "not here". `default` is never reached through `export *`.
+    Resolution is iterative (no recursion limit on deep barrel chains), memoized across queries,
+    and a re-export cycle ends the search on that path.
     """
 
     def __init__(self, xrefs: dict):
@@ -65,21 +71,15 @@ class _ExportIndex:
         self.memo: dict[tuple, object] = {}
 
     def lookup(self, rel: str, name: str):
-        key = (rel, name)
-        if key not in self.memo:
-            # One visited set per query: every (file, name) is expanded at most once, so a
-            # re-export cycle or a dense web of `export *` stays linear in the files reached.
-            self.memo[key] = self._find(rel, name, set())
-        return self.memo[key]
+        hit = self._resolve((rel, name))
+        return None if hit is _AMBIGUOUS else hit
 
-    def _find(self, rel: str, name: str, seen: set):
-        key = (rel, name)
-        if key in seen:
-            return None
-        seen.add(key)
+    def _steps(self, key):
+        """A generator: yields the (file, name) keys it depends on, returns the answer."""
+        rel, name = key
         x = self.x.get(rel)
         if x is None:
-            return None
+            return _NOT_FOUND
         if name in x["exports"]:
             return x["exports"][name]
         if name in x["alias"]:
@@ -87,14 +87,47 @@ class _ExportIndex:
             if local in x["locals"]:
                 return x["locals"][local]
             if local in x["imported"]:
-                return self._find(*x["imported"][local], seen)
-            return None
+                return (yield tuple(x["imported"][local]))
+            return _NOT_FOUND
         if name in x["reexp"]:
-            return self._find(*x["reexp"][name], seen)
+            return (yield tuple(x["reexp"][name]))
         if name != "default" and x["star"]:
-            found = {h for h in (self._find(t, name, seen) for t in x["star"]) if h}
-            return found.pop() if len(found) == 1 else None
-        return None
+            found = []
+            for target in x["star"]:
+                found.append((yield (target, name)))
+            if any(h is _AMBIGUOUS for h in found):
+                return _AMBIGUOUS
+            hits = {h for h in found if h is not _NOT_FOUND}
+            if len(hits) > 1:
+                return _AMBIGUOUS
+            return hits.pop() if hits else _NOT_FOUND
+        return _NOT_FOUND
+
+    def _resolve(self, key):
+        if key in self.memo:
+            return self.memo[key]
+        on_path = {key}
+        stack = [(key, self._steps(key))]
+        sent = None
+        while stack:
+            k, gen = stack[-1]
+            try:
+                sub = gen.send(sent)
+            except StopIteration as stop:
+                self.memo[k] = stop.value
+                on_path.discard(k)
+                stack.pop()
+                sent = stop.value
+                continue
+            if sub in self.memo:
+                sent = self.memo[sub]
+            elif sub in on_path:  # a re-export cycle defines nothing on this path
+                sent = _NOT_FOUND
+            else:
+                on_path.add(sub)
+                stack.append((sub, self._steps(sub)))
+                sent = None
+        return self.memo[key]
 
 
 def link_cross_file_calls(xrefs: dict) -> list[dict]:
@@ -108,8 +141,6 @@ def link_cross_file_calls(xrefs: dict) -> list[dict]:
     for rel in sorted(xrefs):
         for caller, target_rel, name, local in xrefs[rel]["pending"]:
             tgt = index.lookup(target_rel, name)
-            if tgt is None and name == "default":  # `import Foo from './Foo'` naming convention
-                tgt = index.lookup(target_rel, local)
             if tgt and tgt != caller:
                 out.setdefault((caller, tgt), {"source": caller, "target": tgt, "relation": "calls",
                                                 "confidence": "INFERRED", "confidence_score": 0.75,
