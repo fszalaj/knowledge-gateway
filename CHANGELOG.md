@@ -27,11 +27,13 @@ Persistent installations update through their configured updater or an explicit 
 - Python calls made inside methods and at module level are attributed to that method or module.
 
 ### Fixed
-- Python imports are looked up the way the interpreter would for the importing file: directories
-  it adds with `sys.path.insert`/`append` (static `Path(__file__)`/`os.path` expressions), then a
-  plain script's own directory (so a sibling `helper.py`, or a `json.py` that shadows the
-  standard library, is the target), then the repository root. A package's own directory is not
-  on `sys.path`. Sources with a UTF-8 byte order mark parse.
+- Python imports are resolved the way CPython would load them for the importing file
+  (`gateway/codegraph/pyimport.py`): `sys.path.insert`/`append` edits made before the import, at
+  their index; a plain script's own directory ahead of the standard library; then the repository
+  root and `src/`. A regular package beats a same-named module, submodules are searched only in
+  the package found, a deferred import of an already loaded name is the cached module, and a
+  package's own directory is not searched by an absolute import. Sources with a UTF-8 byte order
+  mark parse.
 - `list_graphs` skips JSON in `.graph/` that is not a node-link graph (for example a manifest)
   instead of failing the whole listing.
 - Cap `tree-sitter-language-pack` below 2.0 in the `graph`, `graph-all`, `all` and `dev` extras: the 2.0.0 release

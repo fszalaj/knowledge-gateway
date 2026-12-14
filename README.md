@@ -193,9 +193,13 @@ through an import (`f()` after `import { f } from './x'`, `ns.f()`, a JSX elemen
 Python `from x import f` or `import x as m; m.f()`) is linked to the definition the imported
 file defines or re-exports (barrels with `export { a } from` and `export * from` are followed).
 Those edges carry `scope: cross_file`; calls through objects, dependency injection, dynamic
-imports or string-keyed registries are not linked. Python imports follow the importing file's
-`sys.path`: directories it inserts or appends (static `Path(__file__)` and `os.path`
-expressions), then a plain script's own directory, then the repository root.
+imports or string-keyed registries are not linked. Python imports are resolved the way CPython would load them for
+the importing file: its `sys.path` edits made before the import (`insert` at its index,
+`append`; static `Path(__file__)` and `os.path` expressions), its own directory for a plain
+script (ahead of the standard library, so a local `json.py` shadows it), then the repository
+root and `src/`; a regular package beats a same-named module and the rest of a dotted name is
+searched only inside the package found. A package's own directory is not searched by an
+absolute import.
 
 The dedicated passes store names and references, not values: variable, secret, header and
 body values are left out. Import specifiers are kept as written, so a URL import keeps its query

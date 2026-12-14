@@ -289,8 +289,19 @@ def _call_ref(n, src):
 
 
 _HIDDEN = object()
-_BLOCKS = {"statement_block", "for_statement", "for_in_statement", "catch_clause",
-           "arrow_function", "function_expression", "class_body", "switch_body"}
+_MISSING = object()
+_MEMBER = object()
+_TS_FUNCS = {"function_declaration", "function_expression", "arrow_function", "method_definition",
+             "generator_function_declaration", "generator_function", "function"}
+_TS_CLASSES = {"class_declaration", "class", "abstract_class_declaration"}
+_TS_DECLS = {"function_declaration", "generator_function_declaration", "class_declaration",
+             "abstract_class_declaration"}
+_TS_BLOCKS = {"statement_block", "for_statement", "for_in_statement", "catch_clause", "switch_body"}
+
+
+def _span(n) -> tuple:
+    """A stable key for a tree-sitter node: the bindings hand out fresh wrapper objects."""
+    return (n.start_byte, n.end_byte, n.type)
 
 
 def _pattern_names(n, src) -> set:
@@ -315,16 +326,6 @@ def _pattern_names(n, src) -> set:
         elif k in ("object_pattern", "array_pattern", "rest_pattern"):
             stack.extend(_children(c))
     return out
-
-
-def _in_block(n) -> bool:
-    """Whether a declaration sits inside a block, loop or function body rather than at top level."""
-    p = _parent(n)
-    while p is not None and _kind(p) != "program":
-        if _kind(p) in _BLOCKS:
-            return True
-        p = _parent(p)
-    return False
 
 
 def extract(path: Path, rel: str, resolver=None) -> dict:
@@ -358,9 +359,10 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     ns: dict[str, str] = {}         # namespace import alias -> target rel
     reexp: dict[str, list] = {}     # re-exported name -> [target rel, name there]
     star: list[str] = []            # `export * from` targets
-    declared: dict[str, set] = {}   # container -> names declared inside it (params, locals)
-    local_defs: dict[str, dict] = {}  # container -> nested def name -> id
-    parent_of: dict[str, str] = {}  # def id -> the def (or module) it is declared in
+    # TS/JS lexical scopes: 0 is the module; every function, block, loop and catch opens one.
+    # names maps a bound name to the def id it names, or _HIDDEN for any other binding.
+    scopes: dict[int, dict] = {0: {"parent": None, "fn": True, "names": {}}}
+    decl_scope: dict[tuple, int] = {}  # variable_declarator span -> scope its names live in
     refs: list[list] = []           # [caller, qualifier, name] call sites for the cross-file join
     mod = f"module:{rel}"
     nodes.append({"id": mod, "label": rel, "type": "module", "file_type": lang, "source_file": rel})
@@ -374,7 +376,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             p = _parent(p)
         return p if p is not None and _kind(p) == "export_statement" else None
 
-    def add_def(n, kind, container):
+    def add_def(n, kind, container, scope=0):
         nm = _hcl_name(n, src) if kind == "block" else _def_name(n, src)
         if not nm:
             return container
@@ -387,29 +389,53 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             edges.append({"source": container, "target": nid, "relation": "defines",
                           "confidence": "EXTRACTED"})
             defs_by_name.setdefault(nm, nid)
-            parent_of[nid] = container
             if container == mod:
                 top.setdefault(nm, nid)
-            elif is_ts:
-                local_defs.setdefault(container, {}).setdefault(nm, nid)
+            if is_ts:
+                # only declarations bind a name: `function f`, `class C`, `const f = () => ...`;
+                # a method or an object property's function (`{ f: () => ... }`) binds nothing
+                p = _parent(n)
+                if _kind(n) in _TS_DECLS:
+                    scopes[scope]["names"][nm] = nid
+                elif p is not None and _kind(p) == "variable_declarator" and _span(p) in decl_scope \
+                        and _field(p, "value") is not None and _span(_field(p, "value")) == _span(n):
+                    scopes[decl_scope[_span(p)]]["names"][nm] = nid
             exp = export_of(n) if is_ts and container == mod else None
             if exp is not None:
                 is_default = any(_kind(c) == "default" for c in _children(exp))
                 exports.setdefault("default" if is_default else nm, nid)
         return nid
 
-    stack = [(_root(tree), mod)]
+    def open_scope(parent: int, fn: bool) -> int:
+        sid = len(scopes)
+        scopes[sid] = {"parent": parent, "fn": fn, "names": {}}
+        return sid
+
+    def fn_scope(sid: int) -> int:
+        while not scopes[sid]["fn"]:
+            sid = scopes[sid]["parent"]
+        return sid
+
+    def hide(sid: int, names) -> None:
+        for nm in names:
+            scopes[sid]["names"].setdefault(nm, _HIDDEN)
+
+    stack = [(_root(tree), mod, 0)]
     visited = 0
     while stack and len(nodes) < _MAX_NODES and visited < _MAX_VISIT:
         visited += 1
-        n, container = stack.pop()
+        n, container, scope = stack.pop()
         k = _kind(n)
         nxt = container
+        inner = scope
         if k in _DEFS:
-            nxt = add_def(n, _DEFS[k], container)
-            if is_ts and k == "arrow_function" and _field(n, "parameter") is not None:
-                # `x => ...`: the bare parameter binds inside the arrow (its def, or the enclosing one)
-                declared.setdefault(nxt, set()).update(_pattern_names(_field(n, "parameter"), src))
+            nxt = add_def(n, _DEFS[k], container, scope)
+            if is_ts and k in _TS_FUNCS:
+                inner = open_scope(scope, True)
+                if _field(n, "parameter") is not None:  # `x => ...`
+                    hide(inner, _pattern_names(_field(n, "parameter"), src))
+            elif is_ts and k in _TS_CLASSES:
+                inner = open_scope(scope, False)
         elif k == "block" and lang in _HCL:
             nxt = add_def(n, "block", container)
         elif k in _IMPORTS:
@@ -445,7 +471,9 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                           "relation": "imports", "confidence": "EXTRACTED"})
             if r:
                 clause = next((c for c in _children(n) if _kind(c) == "export_clause"), None)
-                if clause is None:
+                if any(_kind(c) == "namespace_export" for c in _children(n)):
+                    pass  # `export * as ns from`: one namespace object, no named exports
+                elif clause is None:
                     star.append(r)
                 else:
                     for sp in (x for x in _children(clause) if _kind(x) == "export_specifier"):
@@ -465,62 +493,66 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                 ids = [x for x in _children(n) if _kind(x) == "identifier"]
                 if ids:
                     alias["default"] = _clean(_text(ids[0], src))
-        elif is_ts and k == "variable_declarator" and (container != mod or _in_block(n)):
-            # a block-scoped declaration at module level hides the import for module-level calls
-            declared.setdefault(container, set()).update(_pattern_names(_field(n, "name"), src))
+        elif is_ts and k in _TS_BLOCKS:
+            inner = open_scope(scope, False)
+            if k == "for_in_statement":
+                hide(inner, _pattern_names(_field(n, "left"), src))
+            elif k == "catch_clause":
+                hide(inner, _pattern_names(_field(n, "parameter"), src))
+        elif is_ts and k == "variable_declarator":
+            # `var` binds in the function, `let`/`const` in the enclosing block
+            p = _parent(n)
+            target = fn_scope(scope) if p is not None and _kind(p) == "variable_declaration" else scope
+            decl_scope[_span(n)] = target
+            hide(target, _pattern_names(_field(n, "name"), src))
         elif is_ts and k in ("required_parameter", "optional_parameter"):
-            declared.setdefault(container, set()).update(_pattern_names(_field(n, "pattern"), src))
+            hide(scope, _pattern_names(_field(n, "pattern"), src))
         elif is_ts and k == "formal_parameters":
             for c in _children(n):  # plain JS parameters: identifiers, patterns, defaults
                 if _kind(c) not in ("required_parameter", "optional_parameter"):
-                    declared.setdefault(container, set()).update(_pattern_names(c, src))
-        elif is_ts and k in ("for_in_statement", "catch_clause"):
-            pat = _field(n, "left") if k == "for_in_statement" else _field(n, "parameter")
-            declared.setdefault(container, set()).update(_pattern_names(pat, src))
+                    hide(scope, _pattern_names(c, src))
         elif k in _CALLS or (is_ts and k in _JSX):
             nm = _callee_name(n, src) if k in _CALLS else None
             ref = _call_ref(n, src) if is_ts else None
             if nm and k in _CALLS:
-                calls.append((container, nm, ref[0] if ref else None))
+                # a member call on something other than a plain name (`this.f()`, `a.b.f()`) has
+                # no qualifier to look up; it keeps the by-name match within the file
+                calls.append((container, scope, nm, ref[0] if ref else _MEMBER))
             if ref:
                 q, rn = ref
                 # <div> and other lowercase JSX names are host elements, not components
                 if k in _JSX and q is None and rn[:1].islower():
                     ref = None
                 elif k in _JSX and q is None:
-                    calls.append((container, rn, None))
+                    calls.append((container, scope, rn, None))
             if ref:
                 # kept unfiltered: the traversal is LIFO, so imports at the top of the file
                 # are often read after the calls below them; filtered once the file is done
-                refs.append([container, ref[0], ref[1]])
+                refs.append([container, scope, ref[0], ref[1]])
         for c in _children(n):
-            stack.append((c, nxt))
+            stack.append((c, nxt, inner))
 
-    def scope_lookup(caller, name):
-        """What `name` means inside `caller`, walking out through enclosing defs: a nested def's
-        id, HIDDEN for a parameter or local variable, or None when no enclosing def binds it."""
-        c = caller
-        while c is not None and c != mod:
-            if name in local_defs.get(c, {}):
-                return local_defs[c][name]
-            if name in declared.get(c, ()):
-                return _HIDDEN
-            c = parent_of.get(c)
-        return _HIDDEN if name in declared.get(mod, ()) else None
+    def look(sid: int, name: str):
+        """What `name` means in scope `sid`: a def id, _HIDDEN, or _MISSING (unbound in the file)."""
+        while sid is not None:
+            names = scopes[sid]["names"]
+            if name in names:
+                return names[name]
+            sid = scopes[sid]["parent"]
+        return _MISSING
 
-    def hidden(caller, name):  # bound by the calling def or an enclosing one
-        return scope_lookup(caller, name) is not None
-
-    for caller, nm, q in calls:  # resolve within-file calls only
-        if q is not None and (q in ns or scope_lookup(caller, q) is not None):
-            continue  # `ns.f()` / `obj.f()` is not this file's top-level f
-        if q is None:
-            inner = scope_lookup(caller, nm) if is_ts else None
-            if inner is _HIDDEN or (inner is None and nm in bind):
-                continue
-            tgt = inner or defs_by_name.get(nm)
-        else:
+    for caller, sid, nm, q in calls:  # resolve within-file calls only
+        if not is_ts:
             tgt = defs_by_name.get(nm)
+        elif q is _MEMBER:
+            tgt = defs_by_name.get(nm)
+        elif q is None:
+            v = look(sid, nm)
+            tgt = v if isinstance(v, str) else None  # hidden, imported or unbound: not here
+        elif q in ns or look(sid, q) is not _MISSING:
+            continue  # `ns.f()` is the imported module's f, `obj.f()` a local object's
+        else:
+            tgt = defs_by_name.get(nm)  # `this.f()`, `Class.f()`
         if tgt and tgt != caller:
             edges.append({"source": caller, "target": tgt, "relation": "calls",
                           "confidence": "INFERRED", "confidence_score": 0.8})
@@ -536,10 +568,10 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     frag = {"nodes": nodes, "edges": uniq}
     if is_ts:
         pending = []
-        for caller, q, name in refs:
-            if q is None and name in bind and not hidden(caller, name):
+        for caller, sid, q, name in refs:
+            if q is None and name in bind and look(sid, name) is _MISSING:
                 pending.append([caller, bind[name][0], bind[name][1], name])
-            elif q is not None and q in ns and not hidden(caller, q):
+            elif q is not None and q in ns and look(sid, q) is _MISSING:
                 pending.append([caller, ns[q], name, name])
         frag["xref"] = {"rel": rel, "exports": exports, "alias": alias, "locals": top,
                         "imported": bind, "reexp": reexp, "star": star, "pending": pending}

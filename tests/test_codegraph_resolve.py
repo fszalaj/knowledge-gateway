@@ -9,6 +9,7 @@ pytest.importorskip("networkx")
 
 from gateway.codegraph import build_graph
 from gateway.codegraph.resolve import ImportResolver
+from pathlib import Path
 
 
 def _write(p, text):
@@ -193,7 +194,7 @@ def test_python_script_sibling_imports_and_cross_file_calls(tmp_path):
 
 
 def test_python_sys_path_inserts_are_followed(tmp_path):
-    from gateway.codegraph.resolve import script_search_dirs
+    from gateway.codegraph.pyimport import sys_path_ops
     import ast as _ast
     _write(tmp_path / "containers/discovery/app.py", "def publish():\n    return 1\n")
     _write(tmp_path / "containers/discovery/disc.py", "X = 1\n")
@@ -218,9 +219,9 @@ def test_python_sys_path_inserts_are_followed(tmp_path):
     _write(tmp_path / "scripts/escape.py",
            "import sys\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).parents[5] / 'x'))\n")
     tree = _ast.parse((tmp_path / "containers/transfer/job.py").read_text())
-    pre, app = script_search_dirs(tree, "containers/transfer/job.py")
-    assert set(pre) == {"containers/transfer", "containers/discovery"} and app == []
-    assert script_search_dirs(_ast.parse((tmp_path / "scripts/escape.py").read_text()), "scripts/escape.py") == ([], [])
+    ops = sys_path_ops(tree, "containers/transfer/job.py")
+    assert [(o[1], o[2], o[3]) for o in ops] == [("insert", 0, ["containers/discovery", "containers/transfer"])]
+    assert sys_path_ops(_ast.parse((tmp_path / "scripts/escape.py").read_text()), "scripts/escape.py") == []
     imp = _imports(build_graph(tmp_path))
     assert ("module:containers/transfer/job.py", "module:containers/discovery/disc.py") in imp
     assert ("module:scripts/alert.py", "module:modules/fn/alert_format.py") in imp
@@ -409,3 +410,108 @@ def test_deep_reexport_chain_has_no_recursion_limit(tmp_path):
     idx = _ExportIndex(xrefs)
     assert idx.lookup("m0", "x") == "id:x"
     assert idx.lookup("m0", "missing") is None
+
+
+def test_python_imports_match_cpython_lookup(tmp_path):
+    """Four cases where a naive search picks another file than CPython does."""
+    _write(tmp_path / "gen/one.py", "")
+    _write(tmp_path / "gen/two.py", "")
+    _write(tmp_path / "scripts/one.py", "")
+    _write(tmp_path / "scripts/two.py", "")
+    _write(tmp_path / "scripts/kit.py", "")
+    _write(tmp_path / "scripts/kit/__init__.py", "")
+    _write(tmp_path / "scripts/pkg/__init__.py", "sub = 1\n")   # an attribute, not the root pkg/sub.py
+    _write(tmp_path / "pkg/__init__.py", "")
+    _write(tmp_path / "pkg/sub.py", "")
+    _write(tmp_path / "scripts/run.py",
+           "import sys\nfrom pathlib import Path\nGEN = Path(__file__).resolve().parents[1] / 'gen'\n"
+           "sys.path.insert(1, str(GEN))\n"            # behind the script directory
+           "import one\n"
+           "import two\n"
+           "sys.path.insert(0, str(GEN))\n"            # after `import two` ran
+           "import kit\n"
+           "from pkg import sub\n"
+           "def later():\n    import two\n    import late\n    return two, late\n"
+           "if __name__ == '__main__':\n"
+           "    import json as j\n    t, l = later()\n"
+           "    print(j.dumps([m.__file__ for m in (one, two, kit, sys.modules['pkg'], t, l)]))\n")
+    _write(tmp_path / "gen/late.py", "")
+    imp = _imports(build_graph(tmp_path))
+    # CPython itself is the reference.
+    import subprocess as _sp, json as _json, sys as _sys
+    out = _sp.run([_sys.executable, "scripts/run.py"], cwd=tmp_path, capture_output=True, text=True, check=True)
+    real = {str(Path(f).resolve().relative_to(tmp_path.resolve())) for f in _json.loads(out.stdout)}
+    assert real == {"scripts/one.py", "scripts/two.py", "scripts/kit/__init__.py",
+                    "scripts/pkg/__init__.py", "gen/late.py"}
+    for f in real:
+        assert ("module:scripts/run.py", f"module:{f}") in imp, f
+    run = "module:scripts/run.py"
+    assert (run, "module:scripts/one.py") in imp and (run, "module:gen/one.py") not in imp
+    assert (run, "module:scripts/two.py") in imp            # module-level import before the insert
+    assert (run, "module:gen/two.py") not in imp            # a deferred re-import is the cached module
+    assert (run, "module:gen/late.py") in imp               # a new deferred import sees the insert
+    assert (run, "module:scripts/kit/__init__.py") in imp and (run, "module:scripts/kit.py") not in imp
+    assert (run, "module:scripts/pkg/__init__.py") in imp and (run, "module:pkg/sub.py") not in imp
+
+
+def test_ts_lexical_scopes_end_with_their_block(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "lib.ts", "export function f() { return 1 }\nexport function g() { return 2 }\n")
+    _write(tmp_path / "use.ts",
+           "import { f, g } from './lib'\n"
+           "export function arrow(xs) { xs.map(f => f()); return f() }\n"
+           "export function blocks() { { const g = () => 0; g() } return g() }\n"
+           "export const table = { f: () => f() }\n"
+           "export function cb(it) { it('x', () => { const edge = (a) => a; edge(1) }) }\n")
+    data = build_graph(tmp_path)
+    cross = _calls(data, "cross_file")
+    assert ("typescript:use.ts:arrow#L2", "typescript:lib.ts:f#L1") in cross   # the call after the callback
+    assert ("typescript:use.ts:blocks#L3", "typescript:lib.ts:g#L2") in cross  # after the block ends
+    assert ("typescript:use.ts:f#L4", "typescript:lib.ts:f#L1") in cross       # a property name binds nothing
+    e = {(l["source"], l["target"]): l for l in data["links"]}[("typescript:use.ts:cb#L5", "typescript:use.ts:edge#L5")]
+    assert "calls" in (e.get("relations") or [e["relation"]])                    # local call in a callback
+
+
+def test_cyclic_star_barrels_do_not_depend_on_query_order(tmp_path):
+    from gateway.codegraph.build import _ExportIndex
+    def x(exports=None, star=()):
+        return {"exports": exports or {}, "alias": {}, "locals": {}, "imported": {}, "reexp": {},
+                "star": list(star), "pending": []}
+    xrefs = {"A": x(star=["B", "X"]), "B": x(star=["A", "Y"]),
+             "X": x({"f": "id:X.f"}), "Y": x({"f": "id:Y.f"})}
+    for order in (("A", "B"), ("B", "A")):
+        idx = _ExportIndex(xrefs)
+        assert [idx.lookup(m, "f") for m in order] == [None, None]
+    one = {"A": x(star=["B"]), "B": x(star=["A", "Y"]), "Y": x({"f": "id:Y.f"})}
+    for order in (("A", "B"), ("B", "A")):
+        idx = _ExportIndex(one)
+        assert [idx.lookup(m, "f") for m in order] == ["id:Y.f", "id:Y.f"]
+
+
+def test_export_star_as_namespace_exports_no_names(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "lib.ts", "export function f() { return 1 }\n")
+    _write(tmp_path / "index.ts", "export * as lib from './lib'\n")
+    _write(tmp_path / "use.ts", "import { f } from './index'\nexport function run() { f() }\n")
+    assert not _calls(build_graph(tmp_path), "cross_file")
+
+
+def test_python_outer_scope_parts_and_except_names(tmp_path):
+    _write(tmp_path / "scripts/lib.py", "def f():\n    return 1\ndef deco():\n    return lambda x: x\n")
+    _write(tmp_path / "scripts/run.py",
+           "from lib import f, deco\n"
+           "def a(f=f()):\n    return 0\n"                      # default value: the imported f
+           "@deco()\ndef b():\n    return 0\n"                   # decorator: module scope
+           "def c(f):\n    return [f() for f in [f]]\n"          # first iterable: c's f (a parameter)
+           "def d():\n    try:\n        pass\n    except ValueError as f:\n        f()\n")
+    cross = _calls(build_graph(tmp_path), "cross_file")
+    assert ("module:scripts/run.py", "pyfunc:scripts/lib.py:f") in cross
+    assert ("module:scripts/run.py", "pyfunc:scripts/lib.py:deco") in cross
+    assert not any(s in ("pyfunc:scripts/run.py:c", "pyfunc:scripts/run.py:d") for s, _ in cross)
+
+
+def test_python_path_expression_depth_does_not_break_the_build(tmp_path):
+    deep = "Path(__file__)" + ".parent" * 1100
+    _write(tmp_path / "scripts/deep.py", f"import sys\nfrom pathlib import Path\nX = {deep}\nsys.path.insert(0, str(X))\n")
+    _write(tmp_path / "scripts/ok.py", "def g():\n    return 1\n")
+    assert build_graph(tmp_path)["nodes"]

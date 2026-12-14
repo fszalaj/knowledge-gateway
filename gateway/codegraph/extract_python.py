@@ -13,7 +13,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from . import resolve
+from . import pyimport
 
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -63,11 +63,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         elif isinstance(node, ast.ClassDef):
             callers += [(f"pymethod:{rel}:{node.name}.{m.name}", m)
                         for m in node.body if isinstance(m, _FUNC)]
-    owner: dict[int, str] = {}
-    for caller, fn in callers:
-        for c in ast.walk(fn):
-            owner[id(c)] = caller
-    caller_of = lambda n: owner.get(id(n), mod)  # noqa: E731
+    caller_by_scope = {id(fn): caller for caller, fn in callers}
 
     # Name scopes follow Python's: every function, lambda and comprehension has its own, nested
     # in the enclosing one; a class body's names are not visible from its methods. A name is
@@ -75,6 +71,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     # changes what a call in `outer()` reaches.
     scope_parent: dict[int, int | None] = {}
     is_class: set[int] = set()
+    is_func: set[int] = set()
     node_scope: dict[int, int] = {}
     _SCOPES = (*_FUNC, ast.Lambda, ast.ClassDef, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
     scope_parent[0] = None
@@ -82,25 +79,89 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     while walk:
         n, sc = walk.pop()
         node_scope[id(n)] = sc  # a def's own name is bound in the enclosing scope
-        inner = sc
-        if isinstance(n, _SCOPES):
-            scope_parent[id(n)] = sc
-            if isinstance(n, ast.ClassDef):
-                is_class.add(id(n))
-            inner = id(n)
-        walk.extend((c, inner) for c in ast.iter_child_nodes(n))
+        if not isinstance(n, _SCOPES):
+            walk.extend((c, sc) for c in ast.iter_child_nodes(n))
+            continue
+        scope_parent[id(n)] = sc
+        if isinstance(n, ast.ClassDef):
+            is_class.add(id(n))
+        elif isinstance(n, (*_FUNC, ast.Lambda)):
+            is_func.add(id(n))
+        # Evaluated where the def or comprehension stands: decorators, default values, annotations,
+        # class bases and keywords, and a comprehension's first iterable. The rest is inside.
+        outer: list = list(getattr(n, "decorator_list", []))
+        if isinstance(n, (*_FUNC, ast.Lambda)):
+            a = n.args
+            outer += [d for d in (*a.defaults, *a.kw_defaults) if d is not None]
+            if isinstance(n, _FUNC) and n.returns is not None:
+                outer.append(n.returns)
+            outer += [x.annotation for x in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg)
+                      if x is not None and x.annotation is not None]
+        elif isinstance(n, ast.ClassDef):
+            outer += [*n.bases, *n.keywords]
+        elif n.generators:
+            outer.append(n.generators[0].iter)
+        skip = {id(o) for o in outer}
+        walk.extend((o, sc) for o in outer)
+        for c in ast.iter_child_nodes(n):
+            if id(c) in skip:
+                continue
+            if isinstance(c, ast.arguments):  # parameters bind inside; their defaults were handled
+                for x in (*c.posonlyargs, *c.args, *c.kwonlyargs, c.vararg, c.kwarg):
+                    if x is not None:
+                        node_scope[id(x)] = id(n)
+                continue
+            if isinstance(c, ast.comprehension) and c is n.generators[0]:
+                walk.extend((d, id(n)) for d in (c.target, *c.ifs))
+                continue
+            walk.append((c, id(n)))
     scope_of = lambda n: node_scope.get(id(n), 0)  # noqa: E731
 
+    def caller_of(n) -> str:
+        """The top-level function or method whose body runs `n`; the module for decorators,
+        defaults and everything else evaluated at import time."""
+        sc = scope_of(n)
+        while sc not in (None, 0):
+            if sc in caller_by_scope:
+                return caller_by_scope[sc]
+            sc = scope_parent.get(sc)
+        return mod
+
     if resolver is not None:
-        resolver.set_search_dirs(rel, resolve.script_search_dirs(tree, rel))
+        resolver.set_search_dirs(rel, pyimport.sys_path_ops(tree, rel))
     bind: dict[int, dict[str, list]] = {}   # scope -> local name -> [target rel, imported name]
     ns: dict[int, dict[str, str]] = {}      # scope -> local module alias -> target rel
     local: dict[int, set[str]] = {}         # scope -> every other name bound there
+    def deferred(sc: int) -> bool:  # runs after the module has loaded (inside a function)
+        while sc not in (None, 0):
+            if sc in is_func:
+                return True
+            sc = scope_parent.get(sc)
+        return False
+
+    # sys.modules: a deferred import of a name the module already imported at load time gets
+    # that same module back, whatever sys.path says by then.
+    loaded: dict[str, int] = {}
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Import, ast.ImportFrom)) and not deferred(scope_of(n)):
+            for key in ([a.name for a in n.names] if isinstance(n, ast.Import)
+                        else [n.module] if n.module and not n.level else []):
+                loaded[key] = min(loaded.get(key, n.lineno), n.lineno)
+
+    def when(n, sc) -> tuple:
+        if deferred(sc):
+            keys = [a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or ""]
+            if len(keys) == 1 and keys[0] in loaded and not getattr(n, "level", 0):
+                return (loaded[keys[0]], False)
+            return (n.lineno, True)
+        return (n.lineno, False)
+
     for n in ast.walk(tree):
         sc = scope_of(n)
+        at = when(n, sc) if isinstance(n, (ast.Import, ast.ImportFrom)) else (0, False)
         if isinstance(n, ast.Import):
             for a in n.names:
-                r = resolver.resolve_py_abs(a.name, rel) if resolver else None
+                r = resolver.resolve_py_abs(a.name, rel, *at) if resolver else None
                 _imp(f"module:{r}" if r else f"extmodule:{a.name.split('.')[0]}")
                 name = a.asname or a.name.split(".")[0]
                 if r and (a.asname or "." not in a.name):
@@ -109,20 +170,20 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                     local.setdefault(sc, set()).add(name)
         elif isinstance(n, ast.ImportFrom):
             names = [al.name for al in n.names]
-            resolved = (resolver.resolve_py_from(rel, n.module, n.level or 0, names)
+            resolved = (resolver.resolve_py_from(rel, n.module, n.level or 0, names, *at)
                         if resolver else [])
             if resolved:
                 for r in resolved:
                     _imp(f"module:{r}")
             elif n.module:  # unresolved (or no resolver): external top-level, as before
                 _imp(f"extmodule:{n.module.split('.')[0]}")
-            pkg = resolver.resolve_py_from(rel, n.module, n.level or 0, []) if resolved else []
+            pkg = resolver.resolve_py_from(rel, n.module, n.level or 0, [], *at) if resolved else []
             pkg = pkg[0] if pkg else None
             for al in n.names:
                 if al.name == "*":
                     continue
                 name = al.asname or al.name
-                one = resolver.resolve_py_from(rel, n.module, n.level or 0, [al.name]) if resolved else []
+                one = resolver.resolve_py_from(rel, n.module, n.level or 0, [al.name], *at) if resolved else []
                 sub = next((r for r in one if r != pkg), None)  # `from pkg import submodule`
                 if sub:
                     ns.setdefault(sc, {})[name] = sub
@@ -134,6 +195,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             local.setdefault(sc, set()).add(n.id)
         elif isinstance(n, ast.arg):
             local.setdefault(scope_of(n), set()).add(n.arg)
+        elif isinstance(n, ast.ExceptHandler) and n.name:  # `except E as f`
+            local.setdefault(sc, set()).add(n.name)
         elif isinstance(n, (*_FUNC, ast.ClassDef)) and sc != 0:
             local.setdefault(sc, set()).add(n.name)
 

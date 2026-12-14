@@ -60,10 +60,9 @@ class _ExportIndex:
 
     Follows a file's own exports, its local export list (`export { a as b }`, `export default a`),
     named re-exports and `export *`. A name that two `export *` sources provide differently is
-    ambiguous (as in ES modules), and that ambiguity propagates through enclosing `export *`
-    barrels instead of reading as "not here". `default` is never reached through `export *`.
-    Resolution is iterative (no recursion limit on deep barrel chains), memoized across queries,
-    and a re-export cycle ends the search on that path.
+    ambiguous (as in ES modules), also through nested and cyclic barrels. `default` is never
+    reached through `export *`. Resolution is iterative (no recursion limit), memoized, and
+    independent of query order; a cycle of named re-exports defines nothing.
     """
 
     def __init__(self, xrefs: dict):
@@ -74,8 +73,17 @@ class _ExportIndex:
         hit = self._resolve((rel, name))
         return None if hit is _AMBIGUOUS else hit
 
+    def _explicit(self, x: dict, name: str) -> bool:
+        return name in x["exports"] or name in x["alias"] or name in x["reexp"]
+
     def _steps(self, key):
-        """A generator: yields the (file, name) keys it depends on, returns the answer."""
+        """A generator: yields the (file, name) keys it depends on, returns the answer.
+
+        A file's own exports and export list shadow `export *`. Through `export *` the name is
+        searched breadth-first over the star graph (each file once, so cycles are harmless),
+        stopping at files that provide it explicitly; one distinct definition among them is the
+        answer, two are ambiguous. The search does not depend on the order of earlier queries.
+        """
         rel, name = key
         x = self.x.get(rel)
         if x is None:
@@ -91,17 +99,30 @@ class _ExportIndex:
             return _NOT_FOUND
         if name in x["reexp"]:
             return (yield tuple(x["reexp"][name]))
-        if name != "default" and x["star"]:
-            found = []
-            for target in x["star"]:
-                found.append((yield (target, name)))
-            if any(h is _AMBIGUOUS for h in found):
-                return _AMBIGUOUS
-            hits = {h for h in found if h is not _NOT_FOUND}
-            if len(hits) > 1:
-                return _AMBIGUOUS
-            return hits.pop() if hits else _NOT_FOUND
-        return _NOT_FOUND
+        if name == "default" or not x["star"]:
+            return _NOT_FOUND
+        providers, seen, queue = [], {rel}, list(x["star"])
+        while queue:
+            t = queue.pop(0)
+            if t in seen:
+                continue
+            seen.add(t)
+            xt = self.x.get(t)
+            if xt is None:
+                continue
+            if self._explicit(xt, name):
+                providers.append(t)
+            else:
+                queue.extend(xt["star"])
+        found = []
+        for t in providers:
+            found.append((yield (t, name)))
+        if any(h is _AMBIGUOUS for h in found):
+            return _AMBIGUOUS
+        hits = {h for h in found if h is not _NOT_FOUND}
+        if len(hits) > 1:
+            return _AMBIGUOUS
+        return hits.pop() if hits else _NOT_FOUND
 
     def _resolve(self, key):
         if key in self.memo:
