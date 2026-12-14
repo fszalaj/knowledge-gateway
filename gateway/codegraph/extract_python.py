@@ -13,12 +13,14 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from . import resolve
+
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def extract(path: Path, rel: str, resolver=None) -> dict:
     try:
-        tree = ast.parse(Path(path).read_text(encoding="utf-8", errors="replace"))
+        tree = ast.parse(Path(path).read_text(encoding="utf-8-sig", errors="replace"))
     except (SyntaxError, ValueError, OSError):
         # A broken symlink, an unreadable file or a NUL byte in the source is one file's
         # problem: skip it like a syntax error rather than failing the whole build.
@@ -69,6 +71,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             owner[id(c)] = caller
     scope_of = lambda n: owner.get(id(n), mod)  # noqa: E731
 
+    if resolver is not None:
+        resolver.set_search_dirs(rel, resolve.script_search_dirs(tree, rel))
     bind: dict[str, dict[str, list]] = {}   # scope -> local name -> [target rel, imported name]
     ns: dict[str, dict[str, str]] = {}      # scope -> local module alias -> target rel
     local: dict[str, set[str]] = {}         # scope -> names assigned or declared there

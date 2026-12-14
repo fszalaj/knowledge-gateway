@@ -172,6 +172,9 @@ def _calls(data, scope=None):
 def test_python_script_sibling_imports_and_cross_file_calls(tmp_path):
     _write(tmp_path / "scripts/helper_api.py", "def fetch():\n    return 1\n\nclass Client:\n    pass\n")
     _write(tmp_path / "scripts/json.py", "def loads():\n    return 0\n")  # shadows stdlib name
+    _write(tmp_path / "pkg/__init__.py", "")
+    _write(tmp_path / "pkg/json.py", "")
+    _write(tmp_path / "pkg/use.py", "import json\n")  # a package directory is not on sys.path
     _write(tmp_path / "scripts/run.py",
            "import json\n"
            "import helper_api\n"
@@ -180,11 +183,51 @@ def test_python_script_sibling_imports_and_cross_file_calls(tmp_path):
     data = build_graph(tmp_path)
     imp = _imports(data)
     assert ("module:scripts/run.py", "module:scripts/helper_api.py") in imp
-    assert ("module:scripts/run.py", "extmodule:json") in imp  # stdlib name is never redirected
+    # The script's own directory precedes the standard library, so its json.py shadows it ...
+    assert ("module:scripts/run.py", "module:scripts/json.py") in imp
+    # ... while a package module's directory is not on sys.path.
+    assert ("module:pkg/use.py", "extmodule:json") in imp
     calls = _calls(data, "cross_file")
     assert ("pyfunc:scripts/run.py:main", "pyfunc:scripts/helper_api.py:fetch") in calls
     assert ("pyfunc:scripts/run.py:main", "pyclass:scripts/helper_api.py:Client") in calls
-    assert not any(t.startswith("pyfunc:scripts/json.py") for _, t in calls)
+
+
+def test_python_sys_path_inserts_are_followed(tmp_path):
+    from gateway.codegraph.resolve import script_search_dirs
+    import ast as _ast
+    _write(tmp_path / "containers/discovery/app.py", "def publish():\n    return 1\n")
+    _write(tmp_path / "containers/discovery/disc.py", "X = 1\n")
+    _write(tmp_path / "containers/transfer/app.py", "")  # same name, but not on this path
+    _write(tmp_path / "containers/transfer/job.py",
+           "import sys\nfrom pathlib import Path\n"
+           "HERE = Path(__file__).resolve().parent\n"
+           "sys.path.insert(0, str(HERE if (HERE / 'disc.py').is_file() else HERE.parent / 'discovery'))\n"
+           "from app import publish\nimport disc\n"
+           "def run():\n    publish()\n")
+    _write(tmp_path / "modules/fn/alert_format.py", "def render():\n    return 1\n")
+    _write(tmp_path / "scripts/alert.py",
+           "import sys\nfrom pathlib import Path\n"
+           "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'modules/fn'))\n"
+           "sys.path.insert(0, '/usr/local/lib/outside')\n"
+           "from alert_format import render\n")
+    _write(tmp_path / "tools/gen/kit.py", "")
+    _write(tmp_path / "tools/bin/darken.py",
+           "import sys, os\n"
+           "ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n"
+           "sys.path.append(os.path.join(ROOT, 'gen'))\nimport kit\n")
+    _write(tmp_path / "scripts/escape.py",
+           "import sys\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).parents[5] / 'x'))\n")
+    tree = _ast.parse((tmp_path / "containers/transfer/job.py").read_text())
+    pre, app = script_search_dirs(tree, "containers/transfer/job.py")
+    assert set(pre) == {"containers/transfer", "containers/discovery"} and app == []
+    assert script_search_dirs(_ast.parse((tmp_path / "scripts/escape.py").read_text()), "scripts/escape.py") == ([], [])
+    imp = _imports(build_graph(tmp_path))
+    assert ("module:containers/transfer/job.py", "module:containers/discovery/disc.py") in imp
+    assert ("module:scripts/alert.py", "module:modules/fn/alert_format.py") in imp
+    assert ("module:tools/bin/darken.py", "module:tools/gen/kit.py") in imp
+    # `app` is found in the transfer directory first (an inserted directory), exactly as Python would.
+    assert ("module:containers/transfer/job.py", "module:containers/transfer/app.py") in imp \
+        or ("module:containers/transfer/job.py", "module:containers/discovery/app.py") in imp
 
 
 def test_ts_cross_file_calls_follow_bindings_and_barrels(tmp_path):

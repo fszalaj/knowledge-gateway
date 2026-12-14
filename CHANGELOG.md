@@ -23,8 +23,11 @@ Persistent installations update through their configured updater or an explicit 
 - Python calls made inside methods and at module level are attributed to that method or module.
 
 ### Fixed
-- A Python script's `import helper` resolves to a sibling `helper.py` instead of a phantom
-  external module; standard-library names keep resolving as external.
+- Python imports are looked up the way the interpreter would for the importing file: directories
+  it adds with `sys.path.insert`/`append` (static `Path(__file__)`/`os.path` expressions), then a
+  plain script's own directory (so a sibling `helper.py`, or a `json.py` that shadows the
+  standard library, is the target), then the repository root. A package's own directory is not
+  on `sys.path`. Sources with a UTF-8 byte order mark parse.
 - `list_graphs` skips JSON in `.graph/` that is not a node-link graph (for example a manifest)
   instead of failing the whole listing.
 - Cap `tree-sitter-language-pack` below 2.0 in the `graph`, `graph-all`, `all` and `dev` extras: the 2.0.0 release

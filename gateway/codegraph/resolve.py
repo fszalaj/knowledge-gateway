@@ -17,6 +17,7 @@ third-party), exactly as before. Pure stdlib (no networkx) so it imports without
 """
 from __future__ import annotations
 
+import ast
 import json
 import posixpath as pp
 import sys
@@ -92,6 +93,101 @@ def _strip_jsonc(text: str) -> str:
     return "".join(out)
 
 
+def _path_values(node, rel: str, env: dict[str, set[str]]) -> set[str]:
+    """Repo-relative paths a simple path expression can evaluate to (empty when unknown).
+
+    Understands ``__file__``, ``Path(...)``, ``.resolve()``/``.absolute()``, ``.parent``,
+    ``.parents[N]``, ``/ 'literal'``, ``str()``/``os.fspath()``, ``os.path.dirname/join/
+    abspath/realpath``, names assigned from such expressions and both arms of ``a if c else b``.
+    A value that leaves the repository is dropped.
+    """
+    def ev(n) -> set[str]:
+        if isinstance(n, ast.Name):
+            if n.id == "__file__":
+                return {rel}
+            return set(env.get(n.id, ()))
+        if isinstance(n, ast.IfExp):
+            return ev(n.body) | ev(n.orelse)
+        if isinstance(n, ast.Attribute):
+            if n.attr == "parent":
+                return {pp.dirname(v) for v in ev(n.value)}
+            return set()
+        if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Attribute) and n.value.attr == "parents":
+            k = n.slice
+            if isinstance(k, ast.Constant) and isinstance(k.value, int) and k.value >= 0:
+                out = set()
+                for v in ev(n.value.value):
+                    for _ in range(k.value + 1):
+                        if not v:
+                            v = None
+                            break
+                        v = pp.dirname(v)
+                    if v is not None:
+                        out.add(v)
+                return out
+            return set()
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div):
+            if isinstance(n.right, ast.Constant) and isinstance(n.right.value, str):
+                return {pp.join(v, n.right.value) for v in ev(n.left)}
+            return set()
+        if isinstance(n, ast.Call):
+            f = n.func
+            name = f.id if isinstance(f, ast.Name) else (
+                f.attr if isinstance(f, ast.Attribute) else "")
+            if isinstance(f, ast.Attribute) and name in ("resolve", "absolute") and not n.args:
+                return ev(f.value)
+            if name in ("Path", "PurePath", "str", "fspath", "abspath", "realpath", "normpath") and len(n.args) == 1:
+                return ev(n.args[0])
+            if name == "dirname" and len(n.args) == 1:
+                return {pp.dirname(v) for v in ev(n.args[0])}
+            if name == "join" and n.args and all(
+                    isinstance(a, ast.Constant) and isinstance(a.value, str) for a in n.args[1:]):
+                return {pp.join(v, *[a.value for a in n.args[1:]]) for v in ev(n.args[0])}
+        return set()
+
+    out = set()
+    for v in ev(node):
+        v = pp.normpath(v) if v else ""
+        if v == ".":
+            v = ""
+        if v == ".." or v.startswith("../") or v.startswith("/"):
+            continue
+        out.add(v)
+    return out
+
+
+def script_search_dirs(tree, rel: str) -> tuple[list[str], list[str]]:
+    """In-repo directories a Python file adds to sys.path: (prepended, appended), in lookup order.
+
+    Static and conservative: only ``sys.path.insert(i, <path expr>)`` and
+    ``sys.path.append(<path expr>)`` whose expression `_path_values` can evaluate count.
+    """
+    env: dict[str, set[str]] = {}
+    for _ in range(2):  # a second pass picks up names assigned from later-defined names
+        for n in ast.walk(tree):
+            targets = n.targets if isinstance(n, ast.Assign) else (
+                [n.target] if isinstance(n, ast.AnnAssign) and n.value is not None else [])
+            for t in targets:
+                if isinstance(t, ast.Name):
+                    vals = _path_values(n.value, rel, env)
+                    if vals:
+                        env[t.id] = env.get(t.id, set()) | vals
+    inserted: list[str] = []
+    appended: list[str] = []
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+             and n.func.attr in ("insert", "append") and isinstance(n.func.value, ast.Attribute)
+             and n.func.value.attr == "path" and isinstance(n.func.value.value, ast.Name)
+             and n.func.value.value.id == "sys"]
+    for c in sorted(calls, key=lambda c: (c.lineno, c.col_offset)):
+        arg = c.args[-1] if c.args else None
+        if arg is None or (c.func.attr == "insert" and len(c.args) != 2):
+            continue
+        vals = sorted(_path_values(arg, rel, env))
+        (inserted if c.func.attr == "insert" else appended).extend(vals)
+    prepended = list(dict.fromkeys(reversed(inserted)))  # the last insert(0, ...) is searched first
+    return prepended, [d for d in dict.fromkeys(appended) if d not in prepended]
+
+
 def _dotted(parts) -> str:
     """['pkg', 'mod.py'] -> 'pkg.mod'; a package's __init__.py is the package itself."""
     return ".".join(parts[:-1] if parts[-1] == "__init__.py" else parts[:-1] + [parts[-1][:-3]])
@@ -109,6 +205,7 @@ class ImportResolver:
         self.rels = set(rels)
         self._anchor = pp.basename(self._root)
         self._py = self._build_py_index()
+        self._dirs: dict[str, tuple[list[str], list[str]]] = {}
         self._ts_paths, self._ts_path_base, self._ts_baseurl = self._load_tsconfig()
 
     # ---------------------------------------------------------------- Python
@@ -137,23 +234,42 @@ class ImportResolver:
                     inferred.setdefault(tail, rel)
         return {**inferred, **exact}  # an exact path always wins over an inferred one
 
+    def set_search_dirs(self, importer_rel: str, dirs: tuple[list[str], list[str]]) -> None:
+        """Record the in-repo directories a file puts on sys.path: (prepended, appended)."""
+        if dirs[0] or dirs[1]:
+            self._dirs[importer_rel] = dirs
+
     def resolve_py_abs(self, dotted: str | None, importer_rel: str | None = None) -> str | None:
         """`import a.b.c` -> rel of that module/package, or None if not first-party.
 
-        With `importer_rel`, a name that is not a known dotted path is also tried next to the
-        importer: a script run as ``python scripts/x.py`` has ``scripts/`` on sys.path, so its
-        ``import helper`` loads ``scripts/helper.py``. Standard-library names are never
-        redirected to a same-named sibling.
+        With `importer_rel`, the name is looked up the way the interpreter would for that file:
+        directories it inserts into sys.path first, then its own directory when it is a plain
+        script directory (``python scripts/x.py`` puts ``scripts/`` first, ahead of the standard
+        library), then the repository-root dotted path, then a package's own directory and the
+        directories it appends to sys.path.
         """
         if not dotted:
             return None
+        if not importer_rel:
+            return self._py.get(dotted)
+        path = dotted.replace(".", "/")
+        here = pp.dirname(importer_rel)
+        in_package = bool(here) and f"{here}/__init__.py" in self.rels
+        prepended, appended = self._dirs.get(importer_rel, ([], []))
+        first = [*prepended, *([] if in_package else [here])]
+        last = [*([here] if in_package else []), *appended]
+        for d in first:
+            hit = self._py_file(pp.join(d, path) if d else path)
+            if hit:
+                return hit
         hit = self._py.get(dotted)
-        if hit or not importer_rel:
+        if hit:
             return hit
-        if dotted.split(".")[0] in _STDLIB:
-            return None
-        base = pp.dirname(importer_rel)
-        return self._py_file(pp.join(base, dotted.replace(".", "/")) if base else dotted.replace(".", "/"))
+        for d in last:
+            hit = self._py_file(pp.join(d, path) if d else path)
+            if hit and dotted.split(".")[0] not in _STDLIB:
+                return hit
+        return None
 
     def _py_file(self, base: str) -> str | None:
         base = base.strip("/")
