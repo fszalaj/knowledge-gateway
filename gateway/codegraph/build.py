@@ -51,6 +51,57 @@ POST_MERGE_LINKS = (
 )
 
 
+_XREF_DEPTH = 6  # re-export hops followed through barrels before giving up
+
+
+def _xref_lookup(xrefs: dict, rel: str, name: str, depth: int = 0):
+    """The def node id that `name` means when imported from file `rel`, following re-exports."""
+    x = xrefs.get(rel)
+    if x is None or depth > _XREF_DEPTH:
+        return None
+    if name == "default":
+        name = x.get("default") or ""
+        return x["top"].get(name) if name else None
+    if name in x["top"]:
+        return x["top"][name]
+    hop = x["reexp"].get(name)
+    if hop:
+        hit = _xref_lookup(xrefs, hop[0], hop[1], depth + 1)
+        if hit:
+            return hit
+    for target in x["star"]:
+        hit = _xref_lookup(xrefs, target, name, depth + 1)
+        if hit:
+            return hit
+    return None
+
+
+def link_cross_file_calls(xrefs: dict) -> list[dict]:
+    """Cross-file `calls` edges (INFERRED): a call through an import binding (`f()` after
+    `import { f } from './x'`, `ns.f()` after `import * as ns`, `<F/>`, Python `from x import f`
+    or `import x as m; m.f()`) lands on the def that the target file defines or re-exports.
+    Calls that reach nothing first-party (packages, dynamic dispatch) produce no edge."""
+    out: dict[tuple, dict] = {}
+    for rel in sorted(xrefs):
+        x = xrefs[rel]
+        for caller, qual, name in x["pending"]:
+            if qual is None:
+                b = x["bind"].get(name)
+                if not b:
+                    continue
+                tgt = _xref_lookup(xrefs, b[0], b[1])
+                if tgt is None and b[1] == "default":  # `import Foo from './Foo'` convention
+                    tgt = _xref_lookup(xrefs, b[0], name)
+            else:
+                target_rel = x["ns"].get(qual)
+                tgt = _xref_lookup(xrefs, target_rel, name) if target_rel else None
+            if tgt and tgt != caller:
+                out.setdefault((caller, tgt), {"source": caller, "target": tgt, "relation": "calls",
+                                                "confidence": "INFERRED", "confidence_score": 0.75,
+                                                "scope": "cross_file"})
+    return list(out.values())
+
+
 def _merge_edge(G, e: dict) -> None:
     """Add edge `e` to G, merging relation names when the pair already carries another one."""
     u, v = e["source"], e["target"]
@@ -175,6 +226,13 @@ def build_graph(root, languages: list[str] | None = None,
                     G.add_node(end)
             _merge_edge(G, e)
 
+    # Cross-file calls: joins every file's import bindings to the defs other files expose.
+    xrefs = {f["xref"]["rel"]: f["xref"] for f in fragments if f.get("xref")}
+    cross = [e for e in link_cross_file_calls(xrefs) if e["source"] in G and e["target"] in G]
+    for e in cross:
+        if not G.has_edge(e["source"], e["target"]):
+            _merge_edge(G, e)
+
     # Phase 3: post-merge links over the whole graph. INFERRED only, both ends must already be
     # nodes; a link whose hook raises is reported as -1 and contributes nothing.
     link_edges: dict[str, int] = {}
@@ -213,6 +271,8 @@ def build_graph(root, languages: list[str] | None = None,
         "passes": dict(pass_nodes),
         # every post-merge link -> how many node pairs it joined (-1 = it raised, no edges)
         "links": dict(link_edges),
+        # cross-file calls joined through import bindings (0 = none found)
+        "calls_cross_file": len(cross),
         "communities": len(communities),
         "node_count": G.number_of_nodes(),
         "edge_count": G.number_of_edges(),

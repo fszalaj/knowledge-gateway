@@ -127,3 +127,14 @@ def test_neighbors_reports_truncated_edges_too(tmp_path):
     r = graphmod.neighbors(tmp_path, "dense", "n0", depth=2)
     assert len(r["nodes"]) == 25 and len(r["edges"]) == 400   # nodes fit, edges do not
     assert r["truncated"] is True
+
+
+def test_list_graphs_skips_json_that_is_not_a_graph(tmp_path):
+    import json as _json
+    gdir = tmp_path / ".graph"
+    gdir.mkdir()
+    (gdir / "manifest-current.json").write_text(_json.dumps({"graph": "app", "sha": "x"}), encoding="utf-8")
+    (gdir / "app.json").write_text(_json.dumps({"graph": {"node_count": 1}, "nodes": [{"id": "a"}], "links": []}),
+                                   encoding="utf-8")
+    rows = graphmod.list_graphs(tmp_path)
+    assert [r["name"] for r in rows] == ["app"]

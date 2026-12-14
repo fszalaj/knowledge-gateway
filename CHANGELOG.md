@@ -7,7 +7,21 @@ Persistent installations update through their configured updater or an explicit 
 
 ## Unreleased
 
+### Added
+- Cross-file `calls` edges (INFERRED, `scope: cross_file`): calls through JS/TS named, default and
+  namespace imports, JSX elements and Python `from x import f` / `import x as m` bindings now reach
+  the definition in the imported file, following `export { a } from` and `export * from` barrels.
+  Before, every graph held within-file calls only. `graph.calls_cross_file` reports the count.
+- TS/JS re-exports (`export ... from`) are import edges.
+
+### Changed
+- Python calls made inside methods and at module level are attributed to that method or module.
+
 ### Fixed
+- A Python script's `import helper` resolves to a sibling `helper.py` instead of a phantom
+  external module; standard-library names keep resolving as external.
+- `list_graphs` skips JSON in `.graph/` that is not a node-link graph (for example a manifest)
+  instead of failing the whole listing.
 - Cap `tree-sitter-language-pack` below 2.0 in the `graph`, `graph-all`, `all` and `dev` extras: the 2.0.0 release
   (2026-12) breaks the tree-sitter extraction tests, so installs that resolve fresh (`pip install -e .[dev]`) failed.
 

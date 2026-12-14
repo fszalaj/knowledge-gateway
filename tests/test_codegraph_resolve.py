@@ -162,3 +162,51 @@ def test_src_layout_alias_loses_to_an_exact_path_and_is_not_invented_elsewhere(t
     assert r.resolve_py_abs("lib.thing") == "src/lib/thing.py"
     assert r.resolve_py_abs("ns.deep") == "src/ns/deep.py"  # namespace pkg keeps its path
     assert r.resolve_py_abs("examples.pkg.mod") == "examples/pkg/mod.py"
+
+
+def _calls(data, scope=None):
+    return {(l["source"], l["target"]) for l in data["links"]
+            if l.get("relation") == "calls" and (scope is None or l.get("scope") == scope)}
+
+
+def test_python_script_sibling_imports_and_cross_file_calls(tmp_path):
+    _write(tmp_path / "scripts/helper_api.py", "def fetch():\n    return 1\n\nclass Client:\n    pass\n")
+    _write(tmp_path / "scripts/json.py", "def loads():\n    return 0\n")  # shadows stdlib name
+    _write(tmp_path / "scripts/run.py",
+           "import json\n"
+           "import helper_api\n"
+           "from helper_api import fetch as get\n"
+           "def main():\n    get()\n    helper_api.Client()\n    json.loads('1')\n")
+    data = build_graph(tmp_path)
+    imp = _imports(data)
+    assert ("module:scripts/run.py", "module:scripts/helper_api.py") in imp
+    assert ("module:scripts/run.py", "extmodule:json") in imp  # stdlib name is never redirected
+    calls = _calls(data, "cross_file")
+    assert ("pyfunc:scripts/run.py:main", "pyfunc:scripts/helper_api.py:fetch") in calls
+    assert ("pyfunc:scripts/run.py:main", "pyclass:scripts/helper_api.py:Client") in calls
+    assert not any(t.startswith("pyfunc:scripts/json.py") for _, t in calls)
+
+
+def test_ts_cross_file_calls_follow_bindings_and_barrels(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "tsconfig.json", '{"compilerOptions": {"paths": {"@/*": ["./src/*"]}}}')
+    _write(tmp_path / "src/lib/pay.ts",
+           "export function settle() { return 1 }\nexport const helper = () => 2\n")
+    _write(tmp_path / "src/lib/index.ts", "export { settle as settleIt } from './pay'\nexport * from './pay'\n")
+    _write(tmp_path / "src/ui/Card.tsx", "export default function Card() { return null }\n")
+    _write(tmp_path / "src/app/page.tsx",
+           "import { settleIt } from '@/lib'\n"
+           "import * as lib from '@/lib'\n"
+           "import Card from '../ui/Card'\n"
+           "import { other } from 'external-pkg'\n"
+           "export function Page() { settleIt(); lib.helper(); other(); return <Card /> }\n")
+    data = build_graph(tmp_path)
+    calls = _calls(data, "cross_file")
+    page = "tsx:src/app/page.tsx:Page#L5"
+    assert (page, "typescript:src/lib/pay.ts:settle#L1") in calls      # aliased barrel re-export
+    assert (page, "typescript:src/lib/pay.ts:helper#L2") in calls      # namespace + export *
+    assert (page, "tsx:src/ui/Card.tsx:Card#L1") in calls              # default import, JSX use
+    assert all(not t.startswith("extmodule:") for _, t in calls)
+    imp = _imports(data)
+    assert ("module:src/lib/index.ts", "module:src/lib/pay.ts") in imp  # re-export is an import
+    assert data["graph"]["calls_cross_file"] == len(calls)

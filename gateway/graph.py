@@ -52,9 +52,14 @@ def list_graphs(vault_path: Path) -> list[dict]:
             continue
         try:
             g = json.loads(p.read_text(encoding="utf-8"))
-            meta = g.get("graph", {}) if isinstance(g, dict) else {}
         except Exception:
-            meta = {}
+            g = None
+        # Only node-link graphs are listed: a manifest or any other JSON kept beside them in
+        # .graph/ is not a graph, and one such file must not break the listing for the rest.
+        if not (isinstance(g, dict) and isinstance(g.get("nodes"), list)
+                and isinstance(g.get("links"), list)):
+            continue
+        meta = g.get("graph") if isinstance(g.get("graph"), dict) else {}
         prov = manifest.read(p, contain_to=base)
         out.append({"name": p.stem, "nodes": meta.get("node_count"),
                     "edges": meta.get("edge_count"), "communities": meta.get("communities"),

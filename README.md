@@ -188,6 +188,15 @@ into structure:
 | Apps and APIs (Appsmith, HTTP files, ASP.NET Core) | pages, queries and requests, endpoints, and which client calls which endpoint |
 | Dependency manifests | packages and project references |
 
+Calls are inferred. A call to a definition in the same file is linked directly; a call made
+through an import (`f()` after `import { f } from './x'`, `ns.f()`, a JSX element `<F />`,
+Python `from x import f` or `import x as m; m.f()`) is linked to the definition the imported
+file defines or re-exports (barrels with `export { a } from` and `export * from` are followed).
+Those edges carry `scope: cross_file`; calls through objects, dependency injection, dynamic
+imports or string-keyed registries are not linked. A Python script's `import helper` resolves
+to a sibling `helper.py` (the directory a script runs from is on `sys.path`), except for
+standard-library names.
+
 The dedicated passes store names and references, not values: variable, secret, header and
 body values are left out. Import specifiers are kept as written, so a URL import keeps its query
 string; the graph is not a secret scrubber.

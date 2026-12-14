@@ -5,7 +5,9 @@ One dependency covers ~30+ languages. For each parsed file we emit:
     interface / trait / enum / type / namespace / object / HCL block),
   - `defines` containment edges (module -> def, class -> method, ...),
   - `imports` edges (module -> `extmodule:<name>`), capturing framework/library use,
-  - within-file `calls` edges (INFERRED) when a call resolves to a def in the same file.
+  - within-file `calls` edges (INFERRED) when a call resolves to a def in the same file,
+  - for JS/TS an `xref` table (top-level defs, import bindings, re-exports, unresolved call
+    sites incl. JSX elements) that `build.link_cross_file_calls` joins into cross-file calls.
 
 Definitions are matched by tree-sitter node kind (a data table - add a language by adding
 its node kinds), so coverage grows without rewrites. AST-only: no LLM, no network.
@@ -86,6 +88,7 @@ _IMPORTS = {
 }
 # anonymous function kinds: their first identifier child is a parameter, not a name
 _ANON = {"arrow_function", "function_expression", "anonymous_function", "lambda", "func_literal"}
+_JSX = {"jsx_opening_element", "jsx_self_closing_element"}
 _CALLS = {
     "call_expression", "invocation_expression", "method_invocation", "call",
     "function_call_expression", "member_call_expression", "macro_invocation",
@@ -243,6 +246,48 @@ def _callee_name(n, src):
     return _clean(_text(last, src)) if last else None
 
 
+def _string_child(n, src):
+    for c in _children(n):
+        if _kind(c) in _STRING_KINDS:
+            return _clean(_text(c, src))
+    return None
+
+
+def _spec_pairs(n, src):
+    """import_specifier / export_specifier -> (name, alias or name)."""
+    name = _field(n, "name")
+    alias = _field(n, "alias")
+    if name is None:
+        ids = [c for c in _children(n) if _kind(c) in _NAME_KINDS]
+        if not ids:
+            return None
+        name, alias = ids[0], (ids[1] if len(ids) > 1 else None)
+    nm = _clean(_text(name, src))
+    return nm, (_clean(_text(alias, src)) if alias is not None else nm)
+
+
+def _call_ref(n, src):
+    """A call or JSX element -> (qualifier or None, name) when it is `f()`, `ns.f()` or <F/>."""
+    k = _kind(n)
+    target = _field(n, "name") if k in _JSX else (_field(n, "function") or _field(n, "constructor"))
+    if target is None:
+        return None
+    tk = _kind(target)
+    if tk == "identifier":
+        return None, _clean(_text(target, src))
+    if tk in ("member_expression", "nested_identifier"):
+        obj = _field(target, "object")
+        prop = _field(target, "property")
+        if obj is None or prop is None:
+            kids = [c for c in _children(target) if _kind(c) in _NAME_KINDS]
+            if len(kids) != 2:
+                return None
+            obj, prop = kids
+        if _kind(obj) == "identifier":
+            return _clean(_text(obj, src)), _clean(_text(prop, src))
+    return None
+
+
 def extract(path: Path, rel: str, resolver=None) -> dict:
     if not AVAILABLE:
         return {"nodes": [], "edges": []}
@@ -266,6 +311,14 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     seen: set[str] = set()
     defs_by_name: dict[str, str] = {}
     calls: list[tuple[str, str]] = []
+    is_ts = lang in TS_LANGS
+    top: dict[str, str] = {}       # top-level def name -> id (what other files can import)
+    bind: dict[str, list] = {}     # local name -> [target rel, imported name]
+    ns: dict[str, str] = {}        # namespace import alias -> target rel
+    reexp: dict[str, list] = {}    # re-exported name -> [target rel, name there]
+    star: list[str] = []           # `export * from` targets
+    default = [None]               # name of the default-exported def
+    refs: list[list] = []          # [caller, qualifier, name] call sites for the cross-file join
     mod = f"module:{rel}"
     nodes.append({"id": mod, "label": rel, "type": "module", "file_type": lang, "source_file": rel})
 
@@ -282,6 +335,11 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             edges.append({"source": container, "target": nid, "relation": "defines",
                           "confidence": "EXTRACTED"})
             defs_by_name.setdefault(nm, nid)
+            if container == mod:
+                top.setdefault(nm, nid)
+            if is_ts and _kind(_parent(n) or n) == "export_statement" and any(
+                    _kind(c) == "default" for c in _children(_parent(n))):
+                default[0] = nm
         return nid
 
     stack = [(_root(tree), mod)]
@@ -297,17 +355,71 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             nxt = add_def(n, "block", container)
         elif k in _IMPORTS:
             for m in _import_target(n, src):
-                r = resolver.resolve_ts(rel, m) if (resolver and lang in TS_LANGS) else None
+                r = resolver.resolve_ts(rel, m) if (resolver and is_ts) else None
                 edges.append({"source": mod, "target": f"module:{r}" if r else f"extmodule:{m}",
                               "relation": "imports", "confidence": "EXTRACTED"})
-        elif k in _CALLS:
-            nm = _callee_name(n, src)
+            if is_ts and k == "import_statement":
+                spec = _string_child(n, src)
+                r = resolver.resolve_ts(rel, spec) if (resolver and spec) else None
+                if r:
+                    for clause in (c for c in _children(n) if _kind(c) == "import_clause"):
+                        for c in _children(clause):
+                            ck = _kind(c)
+                            if ck == "identifier":
+                                bind[_clean(_text(c, src))] = [r, "default"]
+                            elif ck == "namespace_import":
+                                ids = [x for x in _children(c) if _kind(x) == "identifier"]
+                                if ids:
+                                    ns[_clean(_text(ids[-1], src))] = r
+                            elif ck == "named_imports":
+                                for sp in (x for x in _children(c) if _kind(x) == "import_specifier"):
+                                    pair = _spec_pairs(sp, src)
+                                    if pair:
+                                        bind[pair[1]] = [r, pair[0]]
+            continue  # an import has no definitions or calls below it
+        elif is_ts and k == "export_statement" and _field(n, "source") is not None:
+            # `export { a as b } from './x'` / `export * from './x'`: a barrel re-export is an
+            # import of that module too, and names reached through it resolve to the source.
+            spec = _string_child(n, src)
+            r = resolver.resolve_ts(rel, spec) if (resolver and spec) else None
+            edges.append({"source": mod, "target": f"module:{r}" if r else f"extmodule:{spec}",
+                          "relation": "imports", "confidence": "EXTRACTED"})
+            if r:
+                clause = next((c for c in _children(n) if _kind(c) == "export_clause"), None)
+                if clause is None:
+                    star.append(r)
+                else:
+                    for sp in (x for x in _children(clause) if _kind(x) == "export_specifier"):
+                        pair = _spec_pairs(sp, src)
+                        if pair:
+                            reexp[pair[1]] = [r, pair[0]]
+            continue
+        elif k in _CALLS or (is_ts and k in _JSX):
+            nm = _callee_name(n, src) if k in _CALLS else None
             if nm:
                 calls.append((container, nm))
+            if is_ts:
+                ref = _call_ref(n, src)
+                if ref:
+                    q, rn = ref
+                    if q is None and k in _JSX:
+                        calls.append((container, rn))
+                    # kept unfiltered: the traversal is LIFO, so imports at the top of the file
+                    # are often read after the calls below them; filtered once the file is done
+                    refs.append([container, q, rn])
         for c in _children(n):
             stack.append((c, nxt))
 
+    if is_ts:  # `export default Foo` names an existing def
+        for c in _children(_root(tree)):
+            if _kind(c) == "export_statement" and any(_kind(x) == "default" for x in _children(c)):
+                ids = [x for x in _children(c) if _kind(x) == "identifier"]
+                if ids and default[0] is None:
+                    default[0] = _clean(_text(ids[0], src))
+
     for caller, nm in calls:  # resolve within-file calls only
+        if nm in bind:  # an imported name shadows a same-named local def elsewhere in the file
+            continue
         tgt = defs_by_name.get(nm)
         if tgt and tgt != caller:
             edges.append({"source": caller, "target": tgt, "relation": "calls",
@@ -321,4 +433,9 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             continue
         ek.add(key)
         uniq.append(e)
-    return {"nodes": nodes, "edges": uniq}
+    frag = {"nodes": nodes, "edges": uniq}
+    if is_ts:
+        pending = [r for r in refs if (r[1] is None and r[2] in bind) or (r[1] is not None and r[1] in ns)]
+        frag["xref"] = {"rel": rel, "top": top, "bind": bind, "ns": ns, "reexp": reexp,
+                        "star": star, "default": default[0], "pending": pending}
+    return frag

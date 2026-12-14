@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import posixpath as pp
+import sys
 
 # TS/JS module-resolution extension order (extensionless + .js->.ts(x) + index files).
 _TS_EXTS = (".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json")
@@ -26,6 +27,7 @@ _TS_INDEX_EXTS = (".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs")
 # an explicit .js-family specifier may point at its .ts source (TS / NodeNext)
 _JS_TO_TS = ((".js", (".ts", ".tsx")), (".jsx", (".tsx",)), (".mjs", (".mts",)), (".cjs", (".cts",)))
 TS_LANGS = {"javascript", "typescript", "tsx"}  # langs whose specifiers we resolve
+_STDLIB = frozenset(getattr(sys, "stdlib_module_names", ()))
 _MAX_TSCONFIG_UP = 4  # search the root + up to N parents for a tsconfig/jsconfig
 
 
@@ -135,9 +137,23 @@ class ImportResolver:
                     inferred.setdefault(tail, rel)
         return {**inferred, **exact}  # an exact path always wins over an inferred one
 
-    def resolve_py_abs(self, dotted: str | None) -> str | None:
-        """`import a.b.c` -> rel of that module/package, or None if not first-party."""
-        return self._py.get(dotted) if dotted else None
+    def resolve_py_abs(self, dotted: str | None, importer_rel: str | None = None) -> str | None:
+        """`import a.b.c` -> rel of that module/package, or None if not first-party.
+
+        With `importer_rel`, a name that is not a known dotted path is also tried next to the
+        importer: a script run as ``python scripts/x.py`` has ``scripts/`` on sys.path, so its
+        ``import helper`` loads ``scripts/helper.py``. Standard-library names are never
+        redirected to a same-named sibling.
+        """
+        if not dotted:
+            return None
+        hit = self._py.get(dotted)
+        if hit or not importer_rel:
+            return hit
+        if dotted.split(".")[0] in _STDLIB:
+            return None
+        base = pp.dirname(importer_rel)
+        return self._py_file(pp.join(base, dotted.replace(".", "/")) if base else dotted.replace(".", "/"))
 
     def _py_file(self, base: str) -> str | None:
         base = base.strip("/")
@@ -174,12 +190,12 @@ class ImportResolver:
                     resolved.append(sm)
             if pkg and pkg not in resolved and (not real or len(resolved) < len(real)):
                 resolved.append(pkg)
-        elif module:  # absolute
+        elif module:  # absolute (or a sibling of a script importer)
             for nm in real:
-                r = self.resolve_py_abs(f"{module}.{nm}")
+                r = self.resolve_py_abs(f"{module}.{nm}", importer_rel)
                 if r:
                     resolved.append(r)
-            pkg = self.resolve_py_abs(module)
+            pkg = self.resolve_py_abs(module, importer_rel)
             if pkg and pkg not in resolved and (not real or len(resolved) < len(real)):
                 resolved.append(pkg)
         return list(dict.fromkeys(resolved))
