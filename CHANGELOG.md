@@ -28,12 +28,24 @@ Persistent installations update through their configured updater or an explicit 
 
 ### Fixed
 - Python imports are resolved the way CPython would load them for the importing file
-  (`gateway/codegraph/pyimport.py`): `sys.path.insert`/`append` edits made before the import, at
-  their index; a plain script's own directory ahead of the standard library; then the repository
-  root and `src/`. A regular package beats a same-named module, submodules are searched only in
-  the package found, a deferred import of an already loaded name is the cached module, and a
-  package's own directory is not searched by an absolute import. Sources with a UTF-8 byte order
-  mark parse.
+  (`gateway/codegraph/pyimport.py`, rules in the README): `sys.path` edits apply with list semantics
+  against a modelled standard library position, by scope and run order (a function first called from
+  module code sees only the edits above that call), path tests such as `is_file()` are decided on the
+  files on disk, already imported top-level names are reused with their submodules, a package beats a
+  same-named module (also for relative imports) and a name its `__init__.py` binds is not a submodule.
+  Imports whose search path depends on run-time order carry `dynamic_path: true`. Sources with a UTF-8
+  byte order mark parse.
+- Python: an `except E as f` name shadows other bindings of `f` inside its handler, and calls in
+  annotations of a module with `from __future__ import annotations` are not edges.
+- TS/JS: a function given as a parameter default (`f = () => 1`, also inside destructuring) is the
+  local `f`; `var` in `for-in`/`for-of` binds in the function; a named function expression's name is
+  visible only inside it; `export var` exports; an exported value that is not a function shadows
+  `export *`; a function under an object property is not a local that `export { f }` can name. In a
+  file the parser only recovers from, a call to a name unbound on its scope chain keeps the by-name
+  match within the file.
+- Barrel resolution follows the ES `ResolveExport` cycle rule: a name met again on the current path
+  resolves to nothing for that path only, so mixed `export *` / `export { f } from` cycles give the
+  same answer in every query order; only path-independent results are memoized.
 - `list_graphs` skips JSON in `.graph/` that is not a node-link graph (for example a manifest)
   instead of failing the whole listing.
 - Cap `tree-sitter-language-pack` below 2.0 in the `graph`, `graph-all`, `all` and `dev` extras: the 2.0.0 release

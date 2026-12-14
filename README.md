@@ -194,12 +194,25 @@ Python `from x import f` or `import x as m; m.f()`) is linked to the definition 
 file defines or re-exports (barrels with `export { a } from` and `export * from` are followed).
 Those edges carry `scope: cross_file`; calls through objects, dependency injection, dynamic
 imports or string-keyed registries are not linked. Python imports are resolved the way CPython would load them for
-the importing file: its `sys.path` edits made before the import (`insert` at its index,
-`append`; static `Path(__file__)` and `os.path` expressions), its own directory for a plain
-script (ahead of the standard library, so a local `json.py` shadows it), then the repository
-root and `src/`; a regular package beats a same-named module and the rest of a dotted name is
-searched only inside the package found. A package's own directory is not searched by an
-absolute import.
+the importing file, decided statically:
+
+- the search path starts as a script's (its own directory, the standard library, site-packages)
+  and takes the file's `sys.path.insert`/`append` edits with list semantics, so `insert(1)` lands
+  ahead of the standard library while `insert(-1)`, a large index and `append` land behind it;
+  path expressions (`Path(__file__)`, `.parent`, `os.path`, assigned names, the last assignment
+  winning) are evaluated, and `a if p.is_file() else b` is decided on the files on disk;
+- a module-level import sees the module-level edits above it; an import in a function sees the
+  edits made before module code first calls that function (or all of them) plus the edits above
+  it in the same function;
+- a top-level name already imported earlier is the cached module, also for its submodules
+  (`sys.modules`); a regular package beats a same-named module, also for relative imports, and the
+  rest of a dotted name is searched only inside the package found; `from pkg import name` is the
+  package's own attribute when its `__init__.py` binds `name`;
+- the repository root and `src/` come last, for code run as a module or through a test runner.
+
+Run-time order is not executed: an import whose search path depends on it (a file that edits
+`sys.path` conditionally, in a loop, in a function or with an unknown path, or an import inside a
+function of such a file) is resolved best effort and its edge carries `dynamic_path: true`.
 
 The dedicated passes store names and references, not values: variable, secret, header and
 body values are left out. Import specifiers are kept as written, so a URL import keeps its query

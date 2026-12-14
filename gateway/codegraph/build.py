@@ -11,6 +11,7 @@ is imported lazily so this module is importable without the [graph] extra.
 from __future__ import annotations
 
 import os
+from collections import deque
 from pathlib import Path
 
 from . import (extract_ansible, extract_appsmith, extract_aspnet, extract_beanstalk,
@@ -53,6 +54,8 @@ POST_MERGE_LINKS = (
 
 _NOT_FOUND = None
 _AMBIGUOUS = object()
+_CLEAN = float("inf")
+_MAX_EXPORT_STEPS = 1_000_000  # per lookup; far above any real barrel graph
 
 
 class _ExportIndex:
@@ -67,14 +70,16 @@ class _ExportIndex:
 
     def __init__(self, xrefs: dict):
         self.x = xrefs
-        self.memo: dict[tuple, object] = {}
+        self.memo: dict[tuple, object] = {}  # path-independent results
+        self.top: dict[tuple, object] = {}   # answers to top-level lookups
 
     def lookup(self, rel: str, name: str):
         hit = self._resolve((rel, name))
         return None if hit is _AMBIGUOUS else hit
 
     def _explicit(self, x: dict, name: str) -> bool:
-        return name in x["exports"] or name in x["alias"] or name in x["reexp"]
+        return (name in x["exports"] or name in x["alias"] or name in x["reexp"]
+                or name in x.get("declared", ()))
 
     def _steps(self, key):
         """A generator: yields the (file, name) keys it depends on, returns the answer.
@@ -99,11 +104,13 @@ class _ExportIndex:
             return _NOT_FOUND
         if name in x["reexp"]:
             return (yield tuple(x["reexp"][name]))
+        if name in x.get("declared", ()):  # exported here, but not a function: shadows `export *`
+            return _NOT_FOUND
         if name == "default" or not x["star"]:
             return _NOT_FOUND
-        providers, seen, queue = [], {rel}, list(x["star"])
+        providers, seen, queue = [], {rel}, deque(x["star"])
         while queue:
-            t = queue.pop(0)
+            t = queue.popleft()
             if t in seen:
                 continue
             seen.add(t)
@@ -125,30 +132,48 @@ class _ExportIndex:
         return hits.pop() if hits else _NOT_FOUND
 
     def _resolve(self, key):
+        """Depth-first over `_steps`, without recursion. As in the ES ResolveExport algorithm a
+        key met again on the current path resolves to nothing for that path only, so a result
+        that depended on such a cut is path-dependent: it is kept just for this query. Only
+        results whose computation cut nothing are memoized; they are the same in every context
+        (a context key inside the subtree would have closed a cycle there too)."""
         if key in self.memo:
             return self.memo[key]
-        on_path = {key}
-        stack = [(key, self._steps(key))]
-        sent = None
+        if key in self.top:
+            return self.top[key]
+        depth_of = {key: 0}
+        stack = [[key, self._steps(key), _CLEAN]]  # key, generator, shallowest cut depth below
+        sent, budget = None, _MAX_EXPORT_STEPS
         while stack:
-            k, gen = stack[-1]
+            frame = stack[-1]
+            k, gen = frame[0], frame[1]
+            budget -= 1
+            if budget < 0:  # a pathological barrel web: give up deterministically
+                return self.top.setdefault(key, _NOT_FOUND)
             try:
                 sub = gen.send(sent)
             except StopIteration as stop:
-                self.memo[k] = stop.value
-                on_path.discard(k)
+                depth_of.pop(k)
+                cut = frame[2]
+                if cut == _CLEAN:
+                    self.memo[k] = stop.value
                 stack.pop()
+                if stack:  # a cut anywhere below makes every frame above path-dependent too
+                    stack[-1][2] = min(stack[-1][2], cut)
                 sent = stop.value
+                if not stack:
+                    self.top[k] = stop.value
                 continue
             if sub in self.memo:
                 sent = self.memo[sub]
-            elif sub in on_path:  # a re-export cycle defines nothing on this path
+            elif sub in depth_of:  # met again on this path: nothing, for this path only
+                frame[2] = min(frame[2], depth_of[sub])
                 sent = _NOT_FOUND
             else:
-                on_path.add(sub)
-                stack.append((sub, self._steps(sub)))
+                depth_of[sub] = len(stack)
+                stack.append([sub, self._steps(sub), _CLEAN])
                 sent = None
-        return self.memo[key]
+        return self.top[key]
 
 
 def link_cross_file_calls(xrefs: dict) -> list[dict]:

@@ -617,3 +617,73 @@ def test_python_handler_names_and_unevaluated_annotations(tmp_path):
     cross = _calls(build_graph(tmp_path), "cross_file")
     assert not any(s == "module:scripts/run.py" for s, _ in cross)
     assert not any(s.startswith(("pyfunc:scripts/lazy.py", "module:scripts/lazy.py")) for s, _ in cross)
+
+
+def test_ts_default_parameters_var_loops_and_named_expressions(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "x.ts", "export function f() { return 1 }\n")
+    _write(tmp_path / "use.ts",
+           "import { f } from './x'\n"
+           "export function g(f = () => 42) { return f() }\n"
+           "export function h({ f = () => 42 } = {}) { return f() }\n"
+           "export function k(a: number, f: () => number = () => 1) { return f() }\n"
+           "export function loop() { for (var f of [() => 42]) {} return f() }\n"
+           "export const named = function f2() { return 1 }\n"
+           "export function outer() { return f() }\n")
+    _write(tmp_path / "expr.js",
+           "import { f } from './x'\nconst g = function f() { return 0 };\nexport function use() { f(); g() }\n")
+    data = build_graph(tmp_path)
+    rels = {}
+    for l in data["links"]:
+        rels.setdefault((l["source"], l["target"]), set()).update(l.get("relations") or [l["relation"]])
+    for fn in ("g", "h", "k"):
+        line = {"g": 2, "h": 3, "k": 4}[fn]
+        assert "calls" in rels.get((f"typescript:use.ts:{fn}#L{line}", f"typescript:use.ts:f#L{line}"), set()), fn
+    cross = _calls(data, "cross_file")
+    assert not any(s.startswith(("typescript:use.ts:g#", "typescript:use.ts:h#", "typescript:use.ts:k#",
+                                 "typescript:use.ts:loop#")) for s, _ in cross)
+    assert ("typescript:use.ts:outer#L7", "typescript:x.ts:f#L1") in cross
+    # a named function expression's name is visible only inside it: `f()` in use() is the import
+    assert any(s.startswith("javascript:expr.js:use#") and t == "typescript:x.ts:f#L1" for s, t in cross)
+
+
+def test_ts_calls_survive_parser_error_recovery(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "x.ts", "export function f() { return 1 }\n")
+    # reduced from a valid test file that the tree-sitter grammar only recovers from
+    _write(tmp_path / "t.test.ts",
+           "  const actual = await importOriginal<typeof import('./x')>()\n"
+           "  return { ...actual, f: vi.fn(async () => false) }\n"
+           "async function makeAdmin(label: string): Promise<string> {\n  return label\n}\n"
+           "it('x', async () => { const actorId = await makeAdmin('actor3') })\n")
+    data = build_graph(tmp_path)
+    called = {(l["source"], l["target"]) for l in data["links"] if "calls" in (l.get("relations") or [l["relation"]])}
+    assert any(t.endswith(":makeAdmin#L3") for _, t in called)
+
+
+def test_mixed_named_and_star_cycles_do_not_depend_on_query_order(tmp_path):
+    from gateway.codegraph.build import _ExportIndex
+    def x(exports=None, star=(), reexp=None):
+        return {"exports": exports or {}, "alias": {}, "locals": {}, "imported": {}, "reexp": reexp or {},
+                "star": list(star), "pending": []}
+    # A: export * from B, X;  B: export { f } from A;  X: export function f  (Node: X for both)
+    xrefs = {"A": x(star=["B", "X"]), "B": x(reexp={"f": ["A", "f"]}), "X": x({"f": "id:X.f"})}
+    for order in (("A", "B"), ("B", "A")):
+        idx = _ExportIndex(xrefs)
+        assert [idx.lookup(m, "f") for m in order] == ["id:X.f", "id:X.f"], order
+
+
+def test_ts_export_var_value_exports_and_property_names(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "x.ts", "export function f() { return 1 }\nexport function g() { return 2 }\n"
+                              "export function h() { return 3 }\n")
+    _write(tmp_path / "v.js", "export var f = () => 0\n")
+    _write(tmp_path / "barrel.ts", "export * from './x'\nexport const g = 5\n"
+                                   "const table = { h: () => 0 }\nexport { h }\n")
+    _write(tmp_path / "use.ts",
+           "import { f } from './v.js'\nimport { g, h } from './barrel'\n"
+           "export function run() { f(); g(); h() }\n")
+    cross = _calls(build_graph(tmp_path), "cross_file")
+    assert ("typescript:use.ts:run#L3", "javascript:v.js:f#L1") in cross      # `export var`
+    assert not any(t == "typescript:x.ts:g#L2" for _, t in cross)            # a value export shadows the star
+    assert not any(t.endswith(":h#L3") for _, t in cross)                    # a property is no local
