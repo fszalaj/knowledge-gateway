@@ -27,4 +27,7 @@ updates:
         update-types: ["version-update:semver-major"]
       # tree-sitter 0.26 segfaults on large TypeScript repos; reassess for 0.27.
       - dependency-name: tree-sitter
-        versions: [">=0.26,<0.27"]
+        versions: [">=0.26"]
+      # tree-sitter-language-pack 2.0 removed get_parser.
+      - dependency-name: tree-sitter-language-pack
+        update-types: ["version-update:semver-major"]
