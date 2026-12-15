@@ -231,7 +231,9 @@ def test_python_sys_path_inserts_are_followed(tmp_path):
     assert [(o[1], o[2], o[3]) for o in edits["ops"]] == [("insert", 0, ["containers/discovery"])]
     assert not edits["dynamic"]
     escape = sys_path_ops(_ast.parse((tmp_path / "scripts/escape.py").read_text()), "scripts/escape.py")
-    assert (escape["ops"], escape["dynamic"]) == ([], True)
+    from gateway.codegraph.pyimport import _OUTSIDE
+    # a path above the repository is known to hold no tracked file
+    assert ([o[3] for o in escape["ops"]], escape["dynamic"]) == ([[_OUTSIDE]], False)
     imp = _imports(build_graph(tmp_path))
     assert ("module:containers/transfer/job.py", "module:containers/discovery/disc.py") in imp
     assert ("module:scripts/alert.py", "module:modules/fn/alert_format.py") in imp
@@ -622,6 +624,21 @@ _CPYTHON_CASES = {
         {"scripts/run.py": "import sys\nfrom pathlib import Path\nD = Path(__file__).resolve().parent.parent.parent\n"
                            "sys.path.insert(0, str(D))\nimport h" + _SHOW.format("h"), "h.py": "f = 1\n"},
         ["scripts/run.py"], "scripts/run.py", "h", "h.py"),
+    "a function called only under a condition did not load the module": (
+        {"scripts/run.py": _LIB + "def a():\n    import h\nif False:\n    a()\nsys.path.insert(0, LIB)\nfrom h import f"
+                           + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+    "a local zipimport.py is never the frozen module": (
+        {"scripts/run.py": "import sys\nimport zipimport\nprint(getattr(sys.modules['zipimport'], '__file__', '/frozen'))\n",
+         "scripts/zipimport.py": ""},
+        ["scripts/run.py"], "scripts/run.py", "zipimport", "scripts/zipimport.py"),
+    "a Path object on sys.path is skipped": (
+        {"scripts/run.py": _LIB + "sys.path.insert(0, Path(LIB))\nimport h" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+    "a name the package binds in an executed branch is not its submodule": (
+        {"app/__init__.py": "if True:\n    sub = 1\n", "app/sub.py": "",
+         "app/run.py": "import sys\nfrom . import sub\nprint(sys.modules['app'].__file__)\n"},
+        ["-c", "import app.run"], "app/run.py", None, "app/sub.py"),
     "an import that does not run does not load the module": (
         {"scripts/run.py": _LIB + "if False:\n    import pk\nsys.path.insert(0, LIB)\nimport pk.sub" + _SHOW.format("pk.sub"),
          "scripts/pk/__init__.py": "", "scripts/pk/sub.py": "f = 1\n",
@@ -694,6 +711,47 @@ def test_python_other_search_path_changes_are_flagged(tmp_path, edit):
     flag = {(l["source"], l["target"]): l.get("dynamic_path", False) for l in links}
     assert any(v for (src, _), v in flag.items() if src == "module:scripts/run.py"), edit
     assert flag[("module:scripts/reads.py", "module:lib/h.py")] is False  # plain reads change nothing
+
+
+@pytest.mark.parametrize("code", [
+    "def a():\n    import h\nb = a\nb()\nsys.path.insert(0, LIB)\nfrom h import f\n",
+    "def a():\n    import h\ndef b():\n    if False:\n        a()\nb()\nsys.path.insert(0, LIB)\nfrom h import f\n",
+    "try:\n    raise ValueError\n    import h\nexcept ValueError:\n    pass\nsys.path.insert(0, LIB)\nimport h\n",
+    "if False:\n    class C:\n        import h\nsys.path.insert(0, LIB)\nimport h\n",
+    "s = sys\ns.path[:0] = [LIB]\nimport h\n",
+    "False and sys.path.insert(0, LIB)\nimport h\n",
+    "k = LIB\nk += ''\nx = k\nsys.path.insert(0, x)\nimport h\n",
+    "match LIB:\n    case D:\n        pass\nsys.path.insert(0, D)\nimport h\n",
+    "D = LIB\nfrom os import sep as D\nsys.path.insert(0, D)\nimport h\n",
+    "from site import addsitedir\naddsitedir(LIB)\nimport h\n",
+    "sys.path.insert(64, LIB)\nimport h\n",
+    "sys.path.insert(-1, LIB)\nimport h\n",
+    "sys.path.insert(0, LIB if len(sys.argv) > 3 else str(Path(__file__).resolve().parents[2]))\nimport h\n",
+    "import ns.a\nsys.path.insert(0, LIB)\nfrom ns import b\n",
+])
+def test_python_unsure_search_paths_are_flagged(tmp_path, code):
+    for rel in ("scripts/h.py", "lib/h.py", "scripts/ns/a.py", "lib/ns/b.py"):
+        _write(tmp_path / rel, "f = 1\n")
+    _write(tmp_path / "scripts/run.py", _LIB + code)
+    links = [l for l in build_graph(tmp_path)["links"] if l.get("relation") == "imports"
+             and l["source"] == "module:scripts/run.py" and l["target"].endswith(("h.py", "ns", "b.py", "a.py"))]
+    assert links and any(l.get("dynamic_path") for l in links), code
+
+
+def test_python_bindings_follow_evaluation_order(tmp_path):
+    _write(tmp_path / "scripts/lib.py", "def f():\n    return 1\ndef g():\n    return 2\n")
+    _write(tmp_path / "scripts/rhs.py", "from lib import f\nf = f()\n")
+    _write(tmp_path / "scripts/ann.py", "from lib import f\nf: object\nf()\n")
+    _write(tmp_path / "scripts/alias.py", "def k():\n    return 42\nh = k\nh()\n")
+    _write(tmp_path / "scripts/now.py", "from lib import f\n(lambda: f())()\n[f() for _ in range(1)]\nfrom lib import g as f\n")
+    data = build_graph(tmp_path)
+    cross = _calls(data, "cross_file")
+    local = {(l["source"], l["target"]) for l in data["links"]
+             if "calls" in (l.get("relations") or [l.get("relation")])}
+    assert ("module:scripts/rhs.py", "pyfunc:scripts/lib.py:f") in cross
+    assert ("module:scripts/ann.py", "pyfunc:scripts/lib.py:f") in cross
+    assert ("module:scripts/alias.py", "pyfunc:scripts/alias.py:k") in local
+    assert ("module:scripts/now.py", "pyfunc:scripts/lib.py:f") in cross
 
 
 def test_python_aliased_sys_edits_are_followed(tmp_path):
@@ -875,3 +933,45 @@ def test_python_rebinding_order_handlers_annotations_and_package_attributes(tmp_
     assert not any(s == "module:scripts/exc.py" for s, _ in cross)
     assert not any(s.startswith("pyfunc:scripts/loc.py") for s, _ in cross)
     assert ("module:scripts/usepkg.py", "module:pkg/f.py") in _imports(data)
+
+
+def test_ts_value_export_lists_methods_and_reassigned_names(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "v.ts", "const f = 1\nexport { f }\n")
+    _write(tmp_path / "w.ts", "const a = 2\nexport { a as f }\n")
+    _write(tmp_path / "dv.ts", "export default 3\n")
+    _write(tmp_path / "x.ts", "export function f() { return 4 }\n")
+    _write(tmp_path / "y.ts", "export { default as f } from './dv'\n")
+    for i, other in enumerate(("v", "w", "y")):
+        _write(tmp_path / f"b{i}.ts", f"export * from './{other}'\nexport * from './x'\n")
+        _write(tmp_path / f"u{i}.ts", f"import {{ f }} from './b{i}'\nexport function run() {{ return f() }}\n")
+    _write(tmp_path / "cls.ts",
+           "function key() { return 0 }\n"
+           "class A { static key() { return 1 } go() { return this.key() } }\n"
+           "class B { static key() { return 2 } run() { return B.key() } }\n"
+           "let h = () => 1\nh = () => 2\nexport function useH() { return h() }\n"
+           "function g() { return 3 }\ng = null\nexport function useG() { return g() }\n")
+    data = build_graph(tmp_path)
+    cross = _calls(data, "cross_file")
+    for i in range(3):  # a value and a function under one star name: ambiguous, no edge
+        assert not any(s.startswith(f"typescript:u{i}.ts:") for s, _ in cross), i
+    called = _calls(data)
+    assert ("typescript:cls.ts:go#L2", "typescript:cls.ts:key#L2") in called
+    assert ("typescript:cls.ts:go#L2", "typescript:cls.ts:key#L1") not in called
+    assert ("typescript:cls.ts:run#L3", "typescript:cls.ts:key#L3") in called
+    assert ("typescript:cls.ts:run#L3", "typescript:cls.ts:key#L2") not in called
+    assert not any(s in ("typescript:cls.ts:useH#L6", "typescript:cls.ts:useG#L9") for s, _ in called)
+
+
+def test_exhausted_cycle_budget_gives_no_edge():
+    from gateway.codegraph import build as b
+    def x(exports=None, star=(), reexp=None):
+        return {"exports": exports or {}, "alias": {}, "locals": {}, "imported": {},
+                "reexp": reexp or {}, "star": list(star), "declared": [], "pending": []}
+    # A: export { f } from B;  B: export * from A, X;  X, G: export function f;  top: export * from A, G
+    xrefs = {"A": x(reexp={"f": ["B", "f"]}), "B": x(star=["A", "X"]), "X": x({"f": "id:X.f"}),
+             "G": x({"f": "id:G.f"}), "top": x(star=["A", "G"])}
+    assert b._ExportIndex(xrefs).lookup("top", "f") is None  # X's f and G's f: ambiguous
+    idx = b._ExportIndex(xrefs)
+    idx.cycle_budget = 0
+    assert idx.lookup("top", "f") is None    # A unknown, so not G's f either

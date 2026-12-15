@@ -301,6 +301,16 @@ def _call_ref(n, src):
 _HIDDEN = object()
 _MISSING = object()
 _MEMBER = object()
+_THIS = object()
+
+
+def _is_this_call(n) -> bool:
+    """`this.f()`: a call whose callee is a member of `this`."""
+    target = _field(n, "function")
+    if target is None or _kind(target) != "member_expression":
+        return False
+    obj = _field(target, "object")
+    return obj is not None and _kind(obj) == "this"
 _TS_FUNCS = {"function_declaration", "function_expression", "arrow_function", "method_definition",
              "generator_function_declaration", "generator_function", "function"}
 _TS_CLASSES = {"class_declaration", "class", "abstract_class_declaration"}
@@ -428,6 +438,11 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     star: list[str] = []            # `export * from` targets
     declared: set = set()           # every name an export declaration exports, functions or not
     assigned: list = []             # (scope, name, def id): `f = () => ...` to a declared variable
+    writes: list = []               # (scope, name): every assignment to a plain name
+    inited: set = set()             # (scope, name): a declarator that gives the name a value
+    owner: dict = {}                # def id -> the def or module that contains it
+    members: dict = {}              # (class id, name) -> method id
+    methods: dict = {}              # method name -> first method id with that name
     class_ids: set = set()
     # TS/JS lexical scopes: 0 is the module; every function, block, loop and catch opens one.
     # names maps a bound name to the def id it names, or _HIDDEN for any other binding.
@@ -460,6 +475,10 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             edges.append({"source": container, "target": nid, "relation": "defines",
                           "confidence": "EXTRACTED"})
             defs_by_name.setdefault(nm, nid)
+            owner[nid] = container
+            if container in class_ids:
+                members.setdefault((container, nm), nid)
+                methods.setdefault(nm, nid)
             if container == mod:
                 top.setdefault(nm, nid)
             if is_ts:
@@ -596,6 +615,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                 ids = [x for x in _children(n) if _kind(x) == "identifier"]
                 if ids:
                     alias["default"] = _clean(_text(ids[0], src))
+                else:  # `export default 1`; a function or class here is in `exports` instead
+                    declared.add("default")
         elif is_ts and k in _TS_BLOCKS:
             inner = open_scope(scope, False)
             if k == "for_in_statement":
@@ -610,6 +631,13 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             target = fn_scope(scope) if p is not None and _kind(p) == "variable_declaration" else scope
             decl_scope[_span(n)] = target
             hide(target, _pattern_names(_field(n, "name"), src))
+            if _field(n, "value") is not None:
+                inited.update((target, nm) for nm in _pattern_names(_field(n, "name"), src))
+        elif is_ts and k in ("assignment_expression", "augmented_assignment_expression",
+                             "update_expression"):
+            left = _field(n, "left") if k != "update_expression" else _field(n, "argument")
+            if left is not None and _kind(left) == "identifier":
+                writes.append((scope, _clean(_text(left, src))))
         elif is_ts and k in ("required_parameter", "optional_parameter"):
             hide(scope, _pattern_names(_field(n, "pattern"), src))
         elif is_ts and k == "formal_parameters":
@@ -622,7 +650,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             if nm and k in _CALLS:
                 # a member call on something other than a plain name (`this.f()`, `a.b.f()`) has
                 # no qualifier to look up; it keeps the by-name match within the file
-                calls.append((container, scope, nm, ref[0] if ref else _MEMBER))
+                q = ref[0] if ref else (_THIS if is_ts and _is_this_call(n) else _MEMBER)
+                calls.append((container, scope, nm, q))
             if ref:
                 q, rn = ref
                 # <div> and other lowercase JSX names are host elements, not components
@@ -646,18 +675,47 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             sid = scopes[sid]["parent"]
         return _MISSING
 
-    for sid, nm, nid in assigned:  # the variable an assignment writes, wherever it is declared
-        while sid is not None and nm not in scopes[sid]["names"]:
+    def home(sid: int, name: str):
+        """The scope that declares `name` as seen from `sid`, or None."""
+        while sid is not None and name not in scopes[sid]["names"]:
             sid = scopes[sid]["parent"]
-        if sid is not None and scopes[sid]["names"][nm] is _HIDDEN:
-            scopes[sid]["names"][nm] = nid
+        return sid
+
+    count: dict = {}
+    for sid, nm in writes:
+        d = home(sid, nm)
+        if d is not None:
+            count[(d, nm)] = count.get((d, nm), 0) + 1
+    by_assign: set = set()
+    for sid, nm, nid in assigned:  # the variable an assignment writes, wherever it is declared
+        d = home(sid, nm)
+        # only a variable declared without a value and written once names one function
+        if d is not None and scopes[d]["names"][nm] is _HIDDEN and (d, nm) not in inited \
+                and count.get((d, nm), 0) == 1:
+            scopes[d]["names"][nm] = nid
+            by_assign.add((d, nm))
+    for key in count:  # any other write makes the name's value unknown where it is called
+        d, nm = key
+        if key not in by_assign and isinstance(scopes[d]["names"].get(nm), str):
+            scopes[d]["names"][nm] = _HIDDEN
+
+    def enclosing_class(nid):
+        while nid is not None and nid not in class_ids:
+            nid = owner.get(nid)
+        return nid
 
     broken = is_ts and _has_error(_root(tree))
     for caller, sid, nm, q in calls:  # resolve within-file calls only
         if not is_ts:
             tgt = defs_by_name.get(nm)
+        elif q is _THIS:
+            cls = enclosing_class(caller)
+            tgt = members.get((cls, nm)) if cls is not None else None
+            if tgt is None and broken:
+                tgt = defs_by_name.get(nm)
         elif q is _MEMBER:
-            tgt = defs_by_name.get(nm)
+            # `x.f()` names a method, never a plain function; a damaged tree keeps the name match
+            tgt = defs_by_name.get(nm) if broken or not is_ts else methods.get(nm)
         elif q is None:
             v = look(sid, nm)
             if v is _MISSING and broken and nm not in bind and nm not in _RESERVED:
@@ -668,11 +726,12 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         elif q in ns:
             continue  # `ns.f()` is the imported module's f
         elif look(sid, q) in class_ids:
-            tgt = defs_by_name.get(nm)  # a static member of a class in this file: `Groups.key()`
+            tgt = members.get((look(sid, q), nm))  # a static member: `Groups.key()`
         elif look(sid, q) is not _MISSING:
             continue  # `obj.f()`: a method of a local object, not a function of this file
         else:
-            tgt = defs_by_name.get(nm)  # `this.f()`, `Class.f()`
+            # a method of something not bound in the file
+            tgt = defs_by_name.get(nm) if broken else methods.get(nm)
         if tgt and tgt != caller:
             edges.append({"source": caller, "target": tgt, "relation": "calls",
                           "confidence": "INFERRED", "confidence_score": 0.8})

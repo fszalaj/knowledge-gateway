@@ -22,8 +22,9 @@ STDLIB = frozenset(getattr(sys, "stdlib_module_names", ()))
 # Built into the interpreter or loaded before any script runs: no sys.path entry can shadow them.
 FIXED = frozenset(sys.builtin_module_names) | frozenset({
     "abc", "codecs", "encodings", "genericpath", "io", "ntpath", "os", "posixpath", "site", "stat",
-    "_collections_abc", "_sitebuiltins", "_distutils_hack"})
-_STATIC_INDEX = (0, 1, -1)  # insert indexes whose place is the same in every interpreter layout
+    "_collections_abc", "_sitebuiltins", "_distutils_hack", "zipimport", "importlib", "runpy",
+    "__hello__", "__phello__", "_frozen_importlib", "_frozen_importlib_external"})
+_STATIC_INDEX = (0, 1)  # insert indexes whose place is the same in every interpreter layout
 _SAFE_READS = frozenset({"print", "len", "list", "tuple", "set", "sorted", "str", "repr", "any", "all",
                          "enumerate", "iter", "frozenset", "reversed"})
 _SCRIPT = "<script>"
@@ -37,7 +38,7 @@ def _path_values(node, rel: str, env: dict, files: set = frozenset(), dirs: set 
     ``__file__``, ``Path(...)``, ``.resolve()``/``.absolute()``, ``.parent``, ``.parents[N]``,
     ``/ 'literal'``, ``str()``/``os.fspath()``, ``os.path.dirname/join/abspath/realpath``,
     assigned names and ``a if c else b`` (one arm when `c` tests a known path, else both, unknown
-    when either is). Values leaving the repository are dropped."""
+    when either is). A value leaving the repository is `_OUTSIDE` (known, holds no tracked file)."""
     def ev(n) -> set:
         if isinstance(n, ast.Name):
             return {rel} if n.id == "__file__" else set(env.get(n.id, ()))
@@ -79,15 +80,19 @@ def _path_values(node, rel: str, env: dict, files: set = frozenset(), dirs: set 
 
     out = set()
     for v in ev(node):
+        if v.startswith(_OUTSIDE):
+            out.add(_OUTSIDE)
+            continue
         v = pp.normpath(v) if v else ""
         v = "" if v == "." else v
-        if not (v == ".." or v.startswith("../") or v.startswith("/")):
-            out.add(v)
+        out.add(_OUTSIDE if v == ".." or v.startswith("../") or v.startswith("/") else v)
     return out
 
 
 def _up(v: str) -> str:
     """The parent directory of a repo-relative path; above the root it leaves the repository."""
+    if v.startswith(_OUTSIDE):
+        return _OUTSIDE
     if v == "" or v == ".." or v.startswith("../") or v.startswith("/"):
         return "../" + v if v else ".."
     return pp.dirname(v)
@@ -107,6 +112,48 @@ def _is_sys_path(n, names: set) -> bool:
             and n.value.id in names)
 
 
+_PATH_MAKERS = frozenset({"Path", "PurePath", "PosixPath", "WindowsPath", "PurePosixPath", "PureWindowsPath"})
+_STR_MAKERS = frozenset({"str", "fspath", "dirname", "join", "abspath", "realpath", "normpath", "fsdecode",
+                         "expanduser", "getcwd"})
+
+
+def _entry_kind(expr, assigns: list, depth: int = 0) -> str:
+    """Whether a `sys.path` entry is a string ("str"), a path object the import system skips
+    ("object") or unknown ("?"). A name is what every assignment of it gives."""
+    if depth > 20:
+        return "?"
+    if isinstance(expr, ast.Constant):
+        return "str" if isinstance(expr.value, str) else "object"
+    if isinstance(expr, (ast.JoinedStr,)):
+        return "str"
+    if isinstance(expr, ast.BinOp):
+        if isinstance(expr.op, ast.Div):
+            return "object"
+        if isinstance(expr.op, (ast.Add, ast.Mod)):
+            return "str"
+    if isinstance(expr, ast.Attribute) and expr.attr in ("parent", "parents"):
+        return "object"
+    if isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Attribute) and expr.value.attr == "parents":
+        return "object"
+    if isinstance(expr, ast.Call):
+        f = expr.func
+        name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
+        if name in _STR_MAKERS:
+            return "str"
+        if name in _PATH_MAKERS or name in ("resolve", "absolute", "joinpath", "with_name", "with_suffix"):
+            return "object"
+        if name == "as_posix":
+            return "str"
+        return "?"
+    if isinstance(expr, ast.IfExp):
+        a, b = _entry_kind(expr.body, assigns, depth + 1), _entry_kind(expr.orelse, assigns, depth + 1)
+        return a if a == b else "?"
+    if isinstance(expr, ast.Name):
+        kinds = {_entry_kind(v, assigns, depth + 1) for _, name, v, _, _ in assigns if name == expr.id}
+        return kinds.pop() if len(kinds) == 1 else "?"
+    return "?"
+
+
 def _is_path_edit(c, names: set = frozenset({"sys"})) -> bool:
     return (isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
             and c.func.attr in ("insert", "append") and _is_sys_path(c.func.value, names))
@@ -114,13 +161,21 @@ def _is_path_edit(c, names: set = frozenset({"sys"})) -> bool:
 
 def _other_path_change(tree, names: set, parent: dict) -> bool:
     """Whether the file can change the search path other than by `sys.path.insert/append`:
-    assignment, slicing, `del`, `extend`/`remove`/`pop`, an alias of `sys.path`, passing it to
-    unknown code, `from sys import path` or `site.addsitedir`. Plain reads do not count."""
+    assignment, slicing, `del`, `extend`/`remove`/`pop`, an alias of `sys` or `sys.path`, passing
+    either to unknown code, `from sys import path` or `site.addsitedir`. Plain reads do not count."""
     for n in ast.walk(tree):
         if isinstance(n, ast.ImportFrom) and n.module == "sys" and any(a.name in ("path", "*") for a in n.names):
             return True
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "addsitedir":
+        if isinstance(n, ast.ImportFrom) and n.module == "site":
             return True
+        if isinstance(n, ast.Call) and (isinstance(n.func, ast.Attribute) and n.func.attr == "addsitedir"
+                                        or isinstance(n.func, ast.Name) and n.func.id == "addsitedir"):
+            return True
+        if isinstance(n, ast.Name) and n.id in names and isinstance(n.ctx, ast.Load):
+            up = parent.get(id(n))
+            if not (isinstance(up, ast.Attribute) and up.value is n):
+                return True  # `s = sys` or `sys` handed to other code
+            continue
         if not _is_sys_path(n, names):
             continue
         up = parent.get(id(n))
@@ -159,6 +214,8 @@ def _exists_test(test, rel: str, env: dict, files: set, dirs: set, complete: boo
     if len(vals) != 1:
         return None
     v = vals.pop()
+    if v == _OUTSIDE:
+        return None  # outside the repository: not decidable from its files
     is_file, is_dir = v in files, v == "" or v in dirs
     hit = {"is_file": is_file, "is_dir": is_dir, "exists": is_file or is_dir}[kind]
     return hit if hit or complete else None
@@ -195,40 +252,101 @@ def _class_owned(tree) -> set:
     return out
 
 
-def first_calls(tree, fn_of: dict) -> dict:
-    """id of a top-level function -> position of its first call from module code (also from a
-    decorator, a default value or a class body, which run at import time), directly or through
-    other top-level functions that module code calls."""
+def always_run(tree) -> set:
+    """ids of the statements that run whenever their scope (module, function or class body) runs:
+    not under `if`, a loop, `match`, `try` or an `except` (an earlier statement of a `try` body
+    may raise), but inside `with`."""
+    runs: set = set()
+    stack = [tree]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            runs.update(id(st) for st in x.body)
+            stack.extend(x.body)
+            continue
+        if isinstance(x, (ast.With, ast.AsyncWith)) and id(x) in runs:
+            runs.update(id(st) for st in x.body)
+        stack.extend(c for c in ast.iter_child_nodes(x) if isinstance(c, ast.stmt))
+    return runs
+
+
+def first_calls(tree, fn_of: dict, unknown: set | None = None) -> dict:
+    """id of a top-level function -> position where module code first runs it for certain: a
+    direct call (or decorator use) in a statement that always runs at module level or in a class
+    body, or such a call inside another function module code runs for certain. A function named
+    any other way (a call under a condition, in a nested function, a lambda or an `and`/`or`/`if`
+    expression, an alias, a callback) may run at another time: it is left out and, when `unknown`
+    is given, added to it."""
     by_name = {d.name: id(d) for d in tree.body if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    runs = always_run(tree)
+    parent: dict = {}
+    for n in ast.walk(tree):
+        for c in ast.iter_child_nodes(n):
+            parent[id(c)] = n
+    top = {id(d) for d in tree.body if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+    def certain(ref) -> tuple | None:
+        """(owner, position) when `ref` is a sure call: owner None for module code."""
+        n, call = ref, None
+        up = parent.get(id(n))
+        if isinstance(up, ast.Call) and up.func is n:
+            call = up
+        elif not (isinstance(up, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                  and n in up.decorator_list):
+            return None
+        x = call or n
+        while True:  # up to the statement, through no branch or deferred scope
+            up = parent.get(id(x))
+            if up is None or isinstance(up, (ast.BoolOp, ast.IfExp, ast.Lambda, ast.comprehension,
+                                             ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                return None
+            if isinstance(up, ast.stmt):
+                stmt = up if not (isinstance(up, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                                  and x not in up.body) else up
+                break
+            x = up
+        if id(stmt) not in runs:
+            return None
+        owner = fn_of.get(id(stmt))
+        holder = stmt
+        while id(holder) in parent and not isinstance(parent[id(holder)], ast.Module) and owner is None:
+            holder = parent[id(holder)]
+            if isinstance(holder, ast.ClassDef) and id(holder) not in runs:
+                return None  # a class body under a condition
+        if owner is not None and owner not in top:
+            return None  # inside a nested function or lambda: runs whenever that does
+        return owner, (n.lineno, n.col_offset)
+
     out: dict = {}
-    for st in tree.body:
-        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            a = st.args
-            roots, outer = [*st.decorator_list, *a.defaults, *[d for d in a.kw_defaults if d is not None]], id(st)
-        else:
-            roots, outer = [st], None
-        for r in roots:
-            for c in ast.walk(r):  # not inside a function or lambda of its own
-                if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and fn_of.get(id(c)) == outer \
-                        and c.func.id in by_name:
-                    at, fid = (c.lineno, c.col_offset), by_name[c.func.id]
-                    out[fid] = min(out.get(fid, at), at)
-    # a function called from another one first runs when that one first does
     inner: dict = {}
-    for c in ast.walk(tree):
-        if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id in by_name \
-                and fn_of.get(id(c)) in by_name.values():
-            inner.setdefault(fn_of[id(c)], set()).add(by_name[c.func.id])
+    unsure: set = set()
+    for n in ast.walk(tree):
+        if not (isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in by_name):
+            continue
+        fid, hit = by_name[n.id], certain(n)
+        if hit is None:
+            unsure.add(fid)
+        elif hit[0] is None:
+            out[fid] = min(out.get(fid, hit[1]), hit[1])
+        else:
+            inner.setdefault(hit[0], set()).add(fid)
+    # a function called for certain from another one first runs when that one first does; a
+    # function called from one whose run is unsure is unsure as well
     changed = True
     while changed:
         changed = False
         for caller, callees in inner.items():
-            if caller not in out:
-                continue
             for fid in callees:
-                if out[caller] < out.get(fid, END):
+                if caller in unsure and fid not in unsure:
+                    unsure.add(fid)
+                    changed = True
+                elif caller in out and out[caller] < out.get(fid, END):
                     out[fid] = out[caller]
                     changed = True
+    for fid in unsure:
+        out.pop(fid, None)
+    if unknown is not None:
+        unknown.update(unsure)
     return out
 
 
@@ -253,7 +371,8 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
         for c in ast.iter_child_nodes(n):
             parent_of[id(c)] = n
     names = _sys_names(tree)
-    calls = first_calls(tree, fn_of)
+    unknown: set = set()
+    calls = first_calls(tree, fn_of, unknown)
     body_stmt = {id(st) for st in tree.body}
     defs: dict = {}
     for n in ast.walk(tree):
@@ -272,6 +391,13 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
             if not any(isinstance(a, (ast.Assign, ast.AnnAssign)) and n in getattr(a, "targets", [getattr(a, "target", None)])
                        for a in [parent_of.get(id(up))]):
                 rebound.add(n.id)
+    for n in ast.walk(tree):  # `case ... as d`, `case [d]`, `case {**d}`
+        if isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name:
+            rebound.add(n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            rebound.add(n.rest)
+    imported = {a.asname or a.name.split(".")[0] for n in ast.walk(tree)
+                if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
     assigns = []
     for n in ast.walk(tree):
         if id(n) in in_class:
@@ -282,6 +408,7 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
             if isinstance(t, ast.Name):
                 assigns.append(((n.lineno, n.col_offset), t.id, n.value, fn_of.get(id(n)), id(n) not in body_stmt))
     assigns.sort(key=lambda a: a[0])
+    rebound |= imported & {a[1] for a in assigns}  # `D = LIB` and `from cfg import D`
 
     def env_at(pos, fn) -> tuple:
         """(names -> values, names whose value depends on a branch) as an edit at `pos` sees them."""
@@ -295,12 +422,17 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
                 got = _path_values(value, rel, env, files, dirs, complete)
             except RecursionError:
                 got = set()
+            unsure |= rebound
+            tainted = any(isinstance(x, ast.Name) and x.id in unsure for x in ast.walk(value))
             if conditional:  # may or may not have run
                 env[name] = set(env.get(name, ())) | got
                 unsure.add(name)
             else:
                 env[name] = got
-                unsure.discard(name)
+                if tainted:  # `E = D` with D unsure is just as unsure
+                    unsure.add(name)
+                else:
+                    unsure.discard(name)
         return env, unsure | rebound
 
     parent = parent_of
@@ -322,7 +454,7 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
             else:
                 dynamic = True
                 continue
-            if index not in _STATIC_INDEX and index < 64:
+            if index not in _STATIC_INDEX:
                 dynamic = True  # its place depends on how many entries this interpreter starts with
         elif len(c.args) == 1:
             index = None
@@ -338,6 +470,13 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
         stmt = c
         while id(stmt) in parent and not isinstance(stmt, ast.stmt):
             stmt = parent[id(stmt)]
+        if not (isinstance(stmt, ast.Expr) and stmt.value is c):
+            dynamic = True  # inside `x and ...`, `... if c else ...` or another expression
+        kind = _entry_kind(c.args[-1], assigns)
+        if kind == "object":
+            continue  # a Path object: the import system skips entries that are not strings
+        if kind != "str":
+            dynamic = True
         if not vals and isinstance(c.args[-1], ast.Constant) and isinstance(c.args[-1].value, str) \
                 and c.args[-1].value.startswith("/"):
             vals = [_OUTSIDE]  # a literal path outside the repository: known, holds no tracked file
@@ -345,7 +484,8 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
             dynamic = True
         if vals:
             ops.append((pos, c.func.attr, index, vals, fn))
-    return {"ops": sorted(ops, key=lambda o: o[0]), "dynamic": dynamic, "defs": defs, "calls": calls}
+    return {"ops": sorted(ops, key=lambda o: o[0]), "dynamic": dynamic, "defs": defs, "calls": calls,
+            "unknown": unknown}
 
 
 _ZIP, _STD, _DYNLOAD, _SITE = "<zip>", "<stdlib>", "<lib-dynload>", "<site-packages>"
@@ -386,12 +526,135 @@ def search_order(edits: dict, pos, fn, here: str, in_package: bool, run_at=None)
     return out + [("", False), ("src", False)]
 
 
-def import_is_dynamic(edits: dict, fn, run_known: bool = False, maybe_loaded: bool = False) -> bool:
+def package_binds(tree) -> tuple:
+    """(names, maybe) a package's `__init__.py` binds at top level by assignment, def, class or an
+    import that is not of its own submodule, so that `from pkg import name` gets that object from
+    the package, as CPython does, not the submodule `pkg/name.py`. Branches are followed: an
+    `if` on a constant takes its side, any other branch binds its names only possibly (`maybe`)."""
+    names: set = set()
+    maybe: set = set()
+
+    def targets(nodes) -> list:
+        out, todo = [], list(nodes)
+        while todo:  # names only: `obj.f = 1` and `d[f] = 1` bind no attribute f
+            t = todo.pop()
+            if isinstance(t, ast.Name):
+                out.append(t.id)
+            elif isinstance(t, (ast.Tuple, ast.List)):
+                todo.extend(t.elts)
+            elif isinstance(t, ast.Starred):
+                todo.append(t.value)
+        return out
+
+    def visit(body, sure: bool) -> None:
+        def bind(found):
+            (names if sure else maybe).update(found)
+            if sure:
+                maybe.difference_update(found)
+        for st in body:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bind([st.name])
+            elif isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                if isinstance(st, ast.AnnAssign) and st.value is None:
+                    continue  # `f: object` alone binds nothing
+                bind(targets(st.targets if isinstance(st, ast.Assign) else [st.target]))
+            elif isinstance(st, ast.Delete):  # `del f` unbinds it again
+                for t in targets(st.targets):
+                    if sure:
+                        names.discard(t)
+                        maybe.discard(t)
+                    elif t in names:
+                        maybe.add(t)  # possibly unbound again
+            elif isinstance(st, ast.Import):
+                bind([a.asname or a.name.split(".")[0] for a in st.names])
+            elif isinstance(st, ast.ImportFrom):
+                own = st.level == 1 and not st.module  # `from . import sub` binds the submodule
+                bind([a.asname or a.name for a in st.names
+                      if a.name != "*" and not (own and (a.asname or a.name) == a.name)])
+            elif isinstance(st, ast.If) and isinstance(st.test, ast.Constant):
+                visit(st.body if st.test.value else st.orelse, sure)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                visit(st.body, sure)
+            elif isinstance(st, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+                visit(st.body, False)
+                visit(st.orelse, False)
+            elif isinstance(st, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+                for part in (st.body, *[h.body for h in st.handlers], st.orelse):
+                    visit(part, False)
+                visit(st.finalbody, sure)
+            elif isinstance(st, getattr(ast, "Match", ())):
+                for case in st.cases:
+                    visit(case.body, False)
+
+    visit(tree.body if tree is not None else [], True)
+    names.difference_update(maybe)
+    return frozenset(names), frozenset(maybe)
+
+
+def import_loads(tree) -> dict:
+    """Top-level name -> [(position, function, maybe)] of every absolute import of it: where it may
+    first enter `sys.modules`. `maybe` when the import may not run (see `always_run`)."""
+    fn_of, runs = _function_of(tree), always_run(tree)
+    loads: dict = {}
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Import, ast.ImportFrom)) and not getattr(n, "level", 0):
+            for name in ([a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or ""]):
+                if name:
+                    loads.setdefault(name.split(".")[0], []).append(
+                        ((n.lineno, n.col_offset), fn_of.get(id(n)), id(n) not in runs))
+    return loads
+
+
+def load_point(edits: dict, loads: dict, pos, fn, dotted: str) -> tuple:
+    """(position, function, run_at, run known, maybe loaded, reused) the search for `dotted`
+    imported at `pos` in `fn` happens at, for `search_order` and `import_is_dynamic`.
+
+    sys.modules: the first load of the top-level name that surely ran earlier wins (module code
+    before this point, a function module code surely called before it, or an earlier import in
+    the same function), and its submodules come from there; `reused` is then (that load's time,
+    this import's time). `maybe loaded`: an import that may not have run (a branch, or a
+    function whose calls are unsure) could have loaded it earlier."""
+    first, unknown = edits.get("calls", {}), edits.get("unknown", set())
+    known = fn is None or fn in first
+    run_at = first.get(fn, END) if fn is not None else pos
+    best, maybe = None, None
+    for p, f, cond in loads.get(dotted.split(".")[0], ()):
+        if p == pos and f == fn:
+            continue  # this import itself
+        if f is None:
+            t = p if p < run_at else None
+        elif f == fn:
+            t = (run_at if fn is not None else p) if p < pos else None
+        elif f in unknown:
+            t, cond = (0, 0), True  # may have run at any time
+        else:
+            t = first.get(f)
+            t = t if t is not None and t < run_at else None
+        if t is None:
+            continue
+        if cond:
+            maybe = (t, p) if maybe is None else min(maybe, (t, p))
+        elif best is None or (t, p) < best[0]:
+            best = ((t, p), p, f)
+    unsure = maybe is not None and (best is None or maybe < best[0])
+    if best is None:
+        return (pos, fn, run_at, known, unsure, None)
+    (t, _), p, f = best
+    return (p, f, first.get(f, END) if f is not None else p, f is None or f in first, unsure,
+            (t, run_at if fn is not None else pos))
+
+
+def import_is_dynamic(edits: dict, fn, run_known: bool = False, maybe_loaded: bool = False,
+                      reused: tuple | None = None) -> bool:
     """Whether static analysis cannot be sure of the search path for an import in `fn`: the file
     edits sys.path in a way that cannot be placed, `fn` (whose first call is not known) is
     defined before a module-level edit, so it may run before or after it, or (`maybe_loaded`) an
-    import that may not run would load the name earlier while the file edits sys.path."""
+    import that may not run would load the name earlier while the file edits sys.path, or
+    (`reused`, the (load, use) times of a module loaded earlier) the path changed in between, which
+    a namespace package's search path follows."""
     if edits.get("dynamic") or (maybe_loaded and edits.get("ops")):
+        return True
+    if reused is not None and any(o[4] is None and reused[0] < o[0] < reused[1] for o in edits.get("ops", [])):
         return True
     if fn is None or run_known:
         return False

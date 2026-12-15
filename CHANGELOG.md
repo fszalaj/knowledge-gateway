@@ -57,8 +57,18 @@ Persistent installations update through their configured updater or an explicit 
   `export * as f`) is ambiguous against a function of the same name through `export *`;
   `export default function f` does not export `f`; `export const g = function f() {}` exports `g`.
 - TS/JS: `forwardRef`/`memo` components bind their variable; `f = () => ...` to a declared variable
-  binds it; `Class.staticMethod()` reaches the method of a class in the same file; the damaged-tree
+  binds it; `Class.staticMethod()` reaches that class's own method; the damaged-tree
   fallback ignores reserved words.
+- TS/JS: `this.f()` reaches only a method of the enclosing class and other member calls only class
+  methods, never a top-level function of the same name; a variable written more than once names no
+  function; exported values through export lists, aliases and `export default <value>` are values,
+  ambiguous against a function under `export *`; a barrel cycle whose search budget runs out is
+  unknown (no edge) instead of not found.
+- Python: insert indexes other than 0 and 1, path edits inside expressions, entries of unknown type,
+  names rebound by `match` or an import, possible first loads and modules reused after a later path
+  edit make imports dynamic; `Path` entries are skipped; paths above the repository root resolve to
+  nothing local; `zipimport`, `importlib` and frozen modules are never local; a binding takes effect
+  after its value is evaluated; branch-only names in a package `__init__.py` are uncertain.
 - Python: bindings follow source order within a scope, aliases `g = f` are followed, a nested function
   sees the module binding in force when module code first calls it, the first load of a module in a
   function that module code called earlier is the cached one, module-level `sys.path` edits run before

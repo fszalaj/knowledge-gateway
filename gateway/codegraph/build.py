@@ -104,7 +104,7 @@ class _ExportIndex:
                 return ("done", x["locals"][local])
             if local in x["imported"]:
                 return ("one", tuple(x["imported"][local]))
-            return ("done", _VALUE if local in x.get("values", ()) else _NOT_FOUND)
+            return ("done", _VALUE)  # `const f = 1; export { f }`: a value, not a function
         if name in x["reexp"]:
             return ("one", tuple(x["reexp"][name]))
         if name in x.get("declared", ()):  # exported here, but not a function
@@ -203,7 +203,7 @@ class _ExportIndex:
         """The answer for `start` entered from outside its cycle: a depth-first search of the
         component in which a key met again on the path is nothing for that path only. Keys
         outside the component already have answers. Bounded per key and per build: a
-        pathological component gives nothing rather than an exponential search."""
+        pathological component gives an unknown answer (no edge) rather than an exponential search."""
         budget = _MAX_SCC_STEPS
         path = {start}
         frames = [[start, self._deps(plans[start]), []]]
@@ -211,7 +211,7 @@ class _ExportIndex:
             budget -= 1
             self.cycle_budget -= 1
             if budget < 0 or self.cycle_budget < 0:
-                return _NOT_FOUND
+                return _AMBIGUOUS
             k, deps, found = frames[-1]
             if len(found) < len(deps):
                 d = deps[len(found)]

@@ -223,13 +223,28 @@ effort and its edge carries `dynamic_path: true`, whatever the target (a path kn
 time may hold an external or standard-library name too). A file is also dynamic when it changes
 `sys.path` in any other way (assignment, slicing, `del`, `extend`, an alias of `sys.path`, `from sys
 import path`, passing it to other code, `site.addsitedir`), inserts at an index whose place
-depends on the interpreter's start-up path (other than 0, 1, -1 or 64 and above), or builds a path
-from a name rebound by `+=`, unpacking, `for`, `with` or `global`. Plain reads (`in`, `len`,
+depends on the interpreter's start-up path (any index other than 0 or 1), makes a path edit that
+is not a statement of its own or adds an entry of unknown type (a `Path` object is not a usable entry
+and is skipped), or builds a path from a name rebound by `+=`, unpacking, `for`, `with`, `match`,
+an import or `global`. A module first imported by a statement that may not run, or reused after a
+path edit made between its first load and the import, makes that import dynamic. Plain reads (`in`, `len`,
 `print`, `sys.path[0]`, iteration) change nothing. Built-in modules and those Python loads before
-the script (`os`, `io`, `stat`, `site`, ...) are never local files. A top-level function first
+the script (`os`, `io`, `stat`, `site`, `zipimport`, `importlib`, ...) are never local files; a
+path that climbs above the repository root resolves to nothing local. A top-level function first
 called through another one runs when that one first does. Names follow source order within a scope (a call
 sees the binding above it; a nested function sees the module's binding when module code first calls
-it, or the module's last unconditional one; `g = f` aliases are followed).
+it, or the module's last unconditional one; `g = f` aliases are followed; a `def`, `class` or
+assignment binds once its value is evaluated, so its own decorators, defaults and right-hand side
+see the earlier binding; a name bound only in some branches of a package's `__init__.py` makes
+`from pkg import name` uncertain).
+
+TS/JS precision: an exported name that is not a function (`const f = 1; export { f }`,
+`export { a as f }`, `export default 1` re-exported as `f`) is a value, so it is ambiguous against a
+function of the same name through `export *`; `this.f()` reaches a method of the enclosing class and
+`Class.f()` that class's own method, never a top-level `f`; other member calls (`JSON.parse()`,
+`x.sort()`) reach only class methods of the file; a variable written more than once (or declared
+with a value and then reassigned) names no function. An exhausted cycle budget gives an unknown
+answer, never an edge.
 
 Not linked: calls through objects and instances (`obj.method()`, `this.x.f()` across files),
 dependency injection, callbacks passed as arguments, wrappers other than React `forwardRef`/`memo`,

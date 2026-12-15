@@ -164,11 +164,15 @@ class ImportResolver:
             self._disk = (files, pyimport.all_dirs(files))
         return self._disk
 
+    def edits_of(self, importer_rel: str) -> dict:
+        """The recorded `pyimport.sys_path_ops` result of a file ({} when it edits nothing)."""
+        return self._ops.get(importer_rel, {})
+
     def import_is_dynamic(self, importer_rel: str, fn=None, run_known: bool = False,
-                          maybe_loaded: bool = False) -> bool:
+                          maybe_loaded: bool = False, reused: tuple | None = None) -> bool:
         """Whether the search path of an import in `importer_rel` (inside function `fn`) depends
         on run-time order that static analysis cannot see (`pyimport.import_is_dynamic`)."""
-        return pyimport.import_is_dynamic(self._ops.get(importer_rel, {}), fn, run_known, maybe_loaded)
+        return pyimport.import_is_dynamic(self._ops.get(importer_rel, {}), fn, run_known, maybe_loaded, reused)
 
     def resolve_py_abs(self, dotted: str | None, importer_rel: str | None = None,
                        pos: tuple = pyimport.END, fn=None, run_at=None) -> str | None:
@@ -207,47 +211,18 @@ class ImportResolver:
         return None
 
     def _package_binds(self, init_rel: str) -> frozenset:
-        """Names a package's `__init__.py` binds at top level by assignment, def, class or an
-        import that is not of its own submodule: `from pkg import name` then gets that object
-        from the package, as CPython does, not the submodule `pkg/name.py`."""
+        """Names a package's `__init__.py` binds (`pyimport.package_binds`, possible ones too):
+        `from pkg import name` then gets that object from the package, not `pkg/name.py`."""
         hit = self._binds.get(init_rel)
         if hit is not None:
             return hit
-        names: set = set()
         try:
             with open(pp.join(self._root, init_rel), encoding="utf-8-sig", errors="replace") as fh:
                 tree = ast.parse(fh.read())
         except (OSError, SyntaxError, ValueError):
             tree = None
-        for st in (tree.body if tree else []):
-            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names.add(st.name)
-            elif isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                if isinstance(st, ast.AnnAssign) and st.value is None:
-                    continue  # `f: object` alone binds nothing
-                todo = list(st.targets if isinstance(st, ast.Assign) else [st.target])
-                while todo:  # names only: `obj.f = 1` and `d[f] = 1` bind no attribute f
-                    t = todo.pop()
-                    if isinstance(t, ast.Name):
-                        names.add(t.id)
-                    elif isinstance(t, (ast.Tuple, ast.List)):
-                        todo.extend(t.elts)
-                    elif isinstance(t, ast.Starred):
-                        todo.append(t.value)
-            elif isinstance(st, ast.Delete):  # `del f` unbinds it again
-                todo = list(st.targets)
-                while todo:
-                    t = todo.pop()
-                    if isinstance(t, ast.Name):
-                        names.discard(t.id)
-                    elif isinstance(t, (ast.Tuple, ast.List)):
-                        todo.extend(t.elts)
-            elif isinstance(st, ast.Import):
-                names.update(a.asname or a.name.split(".")[0] for a in st.names)
-            elif isinstance(st, ast.ImportFrom):
-                own = st.level == 1 and not st.module  # `from . import sub` binds the submodule
-                names.update(a.asname or a.name for a in st.names
-                             if a.name != "*" and not (own and (a.asname or a.name) == a.name))
+        sure, maybe = pyimport.package_binds(tree)
+        names = sure | maybe  # a possible binding is taken: the package attribute may well exist
         self._binds[init_rel] = frozenset(names)
         return self._binds[init_rel]
 
