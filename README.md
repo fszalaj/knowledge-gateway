@@ -244,7 +244,10 @@ function of the same name through `export *`; `this.f()` reaches a method of the
 `Class.f()` that class's own method, never a top-level `f`; other member calls (`JSON.parse()`,
 `x.sort()`) reach only class methods of the file; a variable written more than once (or declared
 with a value and then reassigned) names no function. An exhausted cycle budget gives an unknown
-answer, never an edge.
+answer, never an edge. An answer is an export binding (module and local), so
+`export default f` and `export { f }` are two bindings; a package's re-export or `export *`
+keeps a name unresolved; `this` follows the nearest non-arrow function and static and instance
+methods are told apart; member calls on objects the file cannot see give no edge.
 
 Not linked: calls through objects and instances (`obj.method()`, `this.x.f()` across files),
 dependency injection, callbacks passed as arguments, wrappers other than React `forwardRef`/`memo`,

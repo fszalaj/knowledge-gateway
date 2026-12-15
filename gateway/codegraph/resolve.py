@@ -175,14 +175,15 @@ class ImportResolver:
         return pyimport.import_is_dynamic(self._ops.get(importer_rel, {}), fn, run_known, maybe_loaded, reused)
 
     def resolve_py_abs(self, dotted: str | None, importer_rel: str | None = None,
-                       pos: tuple = pyimport.END, fn=None, run_at=None) -> str | None:
+                       pos: tuple = pyimport.END, fn=None, run_at=None, use=None) -> str | None:
         """`import a.b.c` -> rel of that module/package, or None if not first-party.
 
         With `importer_rel` the name is searched the way CPython would for that file
         (`pyimport.search_order`: the sys.path edits that ran before position `pos` in function
         `fn` first run from module code at `run_at`, its own directory for a plain script, then the repository root and src/), a regular
         package beating a module and the rest of the dotted name searched inside the package
-        found. The graphed root's own name (`root.name.x`) is a last resort.
+        found. The graphed root's own name (`root.name.x`) is a last resort. `use` is the import's
+        own (position, function, run_at) when the top-level name loaded earlier (`pos`...).
         """
         if not dotted:
             return None
@@ -190,8 +191,10 @@ class ImportResolver:
             return self._py.get(dotted)
         here = pp.dirname(importer_rel)
         in_package = bool(here) and f"{here}/__init__.py" in self.rels
-        order = pyimport.search_order(self._ops.get(importer_rel, {}), pos, fn, here, in_package, run_at)
-        hit = pyimport.find_module(dotted, order, self.rels, self._pydirs)
+        ops = self._ops.get(importer_rel, {})
+        order = pyimport.search_order(ops, pos, fn, here, in_package, run_at)
+        later = pyimport.search_order(ops, use[0], use[1], here, in_package, use[2]) if use else None
+        hit = pyimport.find_module(dotted, order, self.rels, self._pydirs, later)
         if hit:
             return hit
         head = dotted.split(".")[0]
@@ -210,9 +213,10 @@ class ImportResolver:
             return base + ".py"
         return None
 
-    def _package_binds(self, init_rel: str) -> frozenset:
-        """Names a package's `__init__.py` binds (`pyimport.package_binds`, possible ones too):
-        `from pkg import name` then gets that object from the package, not `pkg/name.py`."""
+    def _package_binds(self, init_rel: str) -> tuple:
+        """(sure, maybe) names a package's `__init__.py` binds (`pyimport.package_binds`):
+        `from pkg import name` then gets that object from the package, not `pkg/name.py`; a name
+        bound only in some branches may be either."""
         hit = self._binds.get(init_rel)
         if hit is not None:
             return hit
@@ -221,18 +225,18 @@ class ImportResolver:
                 tree = ast.parse(fh.read())
         except (OSError, SyntaxError, ValueError):
             tree = None
-        sure, maybe = pyimport.package_binds(tree)
-        names = sure | maybe  # a possible binding is taken: the package attribute may well exist
-        self._binds[init_rel] = frozenset(names)
+        self._binds[init_rel] = pyimport.package_binds(tree)
         return self._binds[init_rel]
 
     def resolve_py_from(self, importer_rel: str, module: str | None, level: int,
-                        names: list[str], pos: tuple = pyimport.END, fn=None, run_at=None) -> list[str]:
+                        names: list[str], pos: tuple = pyimport.END, fn=None, run_at=None,
+                        uncertain: list | None = None, use=None) -> list[str]:
         """`from [.|..]module import n1, n2` -> rels of first-party submodules/package.
 
         A submodule (``module.ni`` is itself a file) is preferred so the edge is precise;
         symbols that are not submodules attach one edge to the package/module instead. A name
-        the package's `__init__.py` binds itself is that object, not a submodule.
+        the package's `__init__.py` binds itself is that object, not a submodule; one it binds only
+        in some branches gets both edges and is appended to `uncertain`.
         """
         real = [n for n in (names or []) if n and n != "*"]
         resolved: list[str] = []
@@ -246,28 +250,37 @@ class ImportResolver:
             if target == ".":
                 target = ""
             pkg = self._py_file(target)
-            bound = self._package_binds(pkg) if pkg and pkg.endswith("/__init__.py") else ()
+            sure, maybe = self._package_binds(pkg) if pkg and pkg.endswith("/__init__.py") else ((), ())
+            attribute = not real
             for nm in real:
-                if nm in bound:
-                    continue
-                sm = self._py_file(pp.join(target, nm) if target else nm)
+                sm = None if nm in sure else self._py_file(pp.join(target, nm) if target else nm)
                 if sm:
                     resolved.append(sm)
-            if pkg and pkg not in resolved and (not real or len(resolved) < len(real)):
+                if not sm or nm in maybe:
+                    attribute = True
+                if sm and nm in maybe and uncertain is not None:
+                    uncertain.append(nm)
+            if pkg and pkg not in resolved and attribute:
                 resolved.append(pkg)
         elif module:  # absolute (or a sibling of a script importer)
-            pkg = self.resolve_py_abs(module, importer_rel, pos, fn, run_at)
+            pkg = self.resolve_py_abs(module, importer_rel, pos, fn, run_at, use)
             # submodules only inside the package found (or a namespace package): never a
             # same-named package elsewhere on the path, and never below a plain module
+            attribute = not real
             if pkg is None or pkg.endswith("/__init__.py"):
-                bound = self._package_binds(pkg) if pkg else ()
+                sure, maybe = self._package_binds(pkg) if pkg else ((), ())
                 for nm in real:
-                    if nm in bound:
-                        continue
-                    r = self.resolve_py_abs(f"{module}.{nm}", importer_rel, pos, fn, run_at)
-                    if r and (pkg is None or r.startswith(pp.dirname(pkg) + "/")):
+                    r = None if nm in sure else self.resolve_py_abs(f"{module}.{nm}", importer_rel, pos, fn, run_at, use)
+                    r = r if r and (pkg is None or r.startswith(pp.dirname(pkg) + "/")) else None
+                    if r:
                         resolved.append(r)
-            if pkg and pkg not in resolved and (not real or len(resolved) < len(real)):
+                    if not r or nm in maybe:
+                        attribute = True
+                    if r and nm in maybe and uncertain is not None:
+                        uncertain.append(nm)
+            else:
+                attribute = True
+            if pkg and pkg not in resolved and attribute:
                 resolved.append(pkg)
         return list(dict.fromkeys(resolved))
 

@@ -63,7 +63,20 @@ Persistent installations update through their configured updater or an explicit 
   methods, never a top-level function of the same name; a variable written more than once names no
   function; exported values through export lists, aliases and `export default <value>` are values,
   ambiguous against a function under `export *`; a barrel cycle whose search budget runs out is
-  unknown (no edge) instead of not found.
+  unknown (no edge) instead of not found. Answers carry the export binding, so `export default f`
+  and `export { f }` are two bindings (ambiguous together under `export *`); a re-export from a
+  package and an `export *` from a package keep a name from resolving to a repository function;
+  `export let f` written again, a destructuring write and a type-only export bind no function;
+  `export default () => ...` is a def named `default`; `this` follows the nearest non-arrow
+  function, static and instance methods are told apart; `(f)()` and `(a ?? b)()` keep the
+  by-name match; member calls on objects the file cannot see (`JSON.parse()`, `this.x.f()`) give
+  no edge. The cycle budget is per strongly connected component, so answers never depend on
+  file or query order; barrel plans are expanded once per key (no quadratic `export *` fan-in).
+- Python: a class body runs where it stands (its calls see the bindings above it) and only when
+  its class statement surely runs; a `Path` object on `sys.path` keeps its list place; a
+  namespace package reused after a path edit searches the current path; a package name bound only
+  in some branches or by a loop gives both the attribute and the submodule edge, flagged; a bare
+  annotation binds nothing; repeated `D = D` assignments are worked out once.
 - Python: insert indexes other than 0 and 1, path edits inside expressions, entries of unknown type,
   names rebound by `match` or an import, possible first loads and modules reused after a later path
   edit make imports dynamic; `Path` entries are skipped; paths above the repository root resolve to

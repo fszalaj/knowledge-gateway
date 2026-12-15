@@ -196,6 +196,8 @@ def _def_name(n, src):
             pf = _field(p, fld)
             if pf:
                 return _clean(_text(pf, src))
+    if p is not None and _kind(p) == "export_statement" and any(_kind(c) == "default" for c in _children(p)):
+        return "default"  # `export default () => 42`, `export default function () {}`
     if p is not None and _kind(p) == "arguments":  # `const F = forwardRef(() => ...)`
         wrapped = _holder(n, src)[1]
         if wrapped:
@@ -276,10 +278,18 @@ def _spec_pairs(n, src):
     return nm, (_clean(_text(alias, src)) if alias is not None else nm)
 
 
+def _unparen(x):
+    """`(f)` -> `f`, through any number of parentheses."""
+    while x is not None and _kind(x) == "parenthesized_expression":
+        inner = [c for c in _children(x) if _kind(c) not in ("(", ")")]
+        x = inner[0] if len(inner) == 1 else None
+    return x
+
+
 def _call_ref(n, src):
     """A call or JSX element -> (qualifier or None, name) when it is `f()`, `ns.f()` or <F/>."""
     k = _kind(n)
-    target = _field(n, "name") if k in _JSX else (_field(n, "function") or _field(n, "constructor"))
+    target = _field(n, "name") if k in _JSX else _unparen(_field(n, "function") or _field(n, "constructor"))
     if target is None:
         return None
     tk = _kind(target)
@@ -302,20 +312,23 @@ _HIDDEN = object()
 _MISSING = object()
 _MEMBER = object()
 _THIS = object()
+_EXPR = object()
 
 
-def _is_this_call(n) -> bool:
-    """`this.f()`: a call whose callee is a member of `this`."""
-    target = _field(n, "function")
+def _member_kind(n):
+    """For a call that is not `f()` or `ns.f()`: _THIS for `this.f()`, _MEMBER for any other member
+    call, _EXPR for a callee computed by an expression (`(a ?? b)()`, `f()()`)."""
+    target = _unparen(_field(n, "function"))
     if target is None or _kind(target) != "member_expression":
-        return False
+        return _EXPR
     obj = _field(target, "object")
-    return obj is not None and _kind(obj) == "this"
+    return _THIS if obj is not None and _kind(obj) == "this" else _MEMBER
 _TS_FUNCS = {"function_declaration", "function_expression", "arrow_function", "method_definition",
              "generator_function_declaration", "generator_function", "function"}
 _TS_CLASSES = {"class_declaration", "class", "abstract_class_declaration"}
 _TS_DECLS = {"function_declaration", "generator_function_declaration", "class_declaration",
              "abstract_class_declaration"}
+_TS_TYPES = {"interface_declaration", "type_alias_declaration"}  # no run-time binding
 _TS_BLOCKS = {"statement_block", "for_statement", "for_in_statement", "catch_clause", "switch_body"}
 
 
@@ -441,8 +454,10 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     writes: list = []               # (scope, name): every assignment to a plain name
     inited: set = set()             # (scope, name): a declarator that gives the name a value
     owner: dict = {}                # def id -> the def or module that contains it
-    members: dict = {}              # (class id, name) -> method id
-    methods: dict = {}              # method name -> first method id with that name
+    members: dict = {}              # (class id, name, static) -> method id
+    static_ids: set = set()         # methods declared `static`
+    default_expr = False            # `export default name`: a *default* binding of its own
+    star_ext = False                # `export * from` a module outside the repository
     class_ids: set = set()
     # TS/JS lexical scopes: 0 is the module; every function, block, loop and catch opens one.
     # names maps a bound name to the def id it names, or _HIDDEN for any other binding.
@@ -477,8 +492,10 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             defs_by_name.setdefault(nm, nid)
             owner[nid] = container
             if container in class_ids:
-                members.setdefault((container, nm), nid)
-                methods.setdefault(nm, nid)
+                static = any(_kind(c) == "static" for c in _children(n))
+                if static:
+                    static_ids.add(nid)
+                members.setdefault((container, nm, static), nid)
             if container == mod:
                 top.setdefault(nm, nid)
             if is_ts:
@@ -503,6 +520,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                 exp = export_of(n)
                 if exp is None and holder is not None and _kind(holder) == "variable_declarator":
                     exp = export_of(holder)
+            if exp is not None and _kind(n) in _TS_TYPES:
+                exp = None  # a type: nothing to export at run time, nothing to call
             if exp is not None:
                 if any(_kind(c) == "default" for c in _children(exp)):
                     exports.setdefault("default", nid)
@@ -536,6 +555,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             nxt = add_def(n, _DEFS[k], container, scope)
             if is_ts and k in _TS_FUNCS:
                 inner = open_scope(scope, True)
+                scopes[inner]["kind"] = k
+                scopes[inner]["def"] = nxt if nxt != container else None
                 own = _field(n, "name")
                 if own is not None and k in ("function_expression", "function", "generator_function") \
                         and isinstance(nxt, str) and nxt != container:
@@ -582,17 +603,21 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                 ids = [c for c in _children(ns_exp) if _kind(c) in ("identifier", "string")]
                 if ids:
                     declared.add(_clean(_text(ids[-1], src)).strip("'\""))
-            if r:
-                clause = next((c for c in _children(n) if _kind(c) == "export_clause"), None)
-                if ns_exp is not None:
-                    pass
-                elif clause is None:
+            clause = next((c for c in _children(n) if _kind(c) == "export_clause"), None)
+            if ns_exp is not None:
+                pass
+            elif clause is None:
+                if r:
                     star.append(r)
                 else:
-                    for sp in (x for x in _children(clause) if _kind(x) == "export_specifier"):
-                        pair = _spec_pairs(sp, src)
-                        if pair:
-                            reexp[pair[1]] = [r, pair[0]]
+                    star_ext = True  # a package's names: unknown, they may clash through `*`
+            else:
+                for sp in (x for x in _children(clause) if _kind(x) == "export_specifier"):
+                    pair = _spec_pairs(sp, src)
+                    if pair and r:
+                        reexp[pair[1]] = [r, pair[0]]
+                    elif pair:
+                        declared.add(pair[1])  # from a package: not a function of this repository
             continue
         elif is_ts and k == "export_statement":
             # local export list (`export { a, b as c }`) and `export default name`
@@ -604,7 +629,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                 if _kind(decl) in ("lexical_declaration", "variable_declaration"):
                     for d in (c for c in _children(decl) if _kind(c) == "variable_declarator"):
                         declared.update(_pattern_names(_field(d, "name"), src))
-                elif _field(decl, "name") is not None:
+                elif _field(decl, "name") is not None and _kind(decl) not in _TS_TYPES:
                     declared.add(_clean(_text(_field(decl, "name"), src)))
             if clause is not None:
                 for sp in (x for x in _children(clause) if _kind(x) == "export_specifier"):
@@ -615,6 +640,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                 ids = [x for x in _children(n) if _kind(x) == "identifier"]
                 if ids:
                     alias["default"] = _clean(_text(ids[0], src))
+                    default_expr = True
                 else:  # `export default 1`; a function or class here is in `exports` instead
                     declared.add("default")
         elif is_ts and k in _TS_BLOCKS:
@@ -638,6 +664,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             left = _field(n, "left") if k != "update_expression" else _field(n, "argument")
             if left is not None and _kind(left) == "identifier":
                 writes.append((scope, _clean(_text(left, src))))
+            elif left is not None and _kind(left) in ("array_pattern", "object_pattern"):
+                writes.extend((scope, nm) for nm in _pattern_names(left, src))  # `[f] = [g]`
         elif is_ts and k in ("required_parameter", "optional_parameter"):
             hide(scope, _pattern_names(_field(n, "pattern"), src))
         elif is_ts and k == "formal_parameters":
@@ -650,7 +678,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             if nm and k in _CALLS:
                 # a member call on something other than a plain name (`this.f()`, `a.b.f()`) has
                 # no qualifier to look up; it keeps the by-name match within the file
-                q = ref[0] if ref else (_THIS if is_ts and _is_this_call(n) else _MEMBER)
+                q = ref[0] if ref else (_member_kind(n) if is_ts else _MEMBER)
                 calls.append((container, scope, nm, q))
             if ref:
                 q, rn = ref
@@ -698,24 +726,41 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         d, nm = key
         if key not in by_assign and isinstance(scopes[d]["names"].get(nm), str):
             scopes[d]["names"][nm] = _HIDDEN
+            if d == 0 and nm in exports:  # `export let f = ...; f = ...`: a live binding
+                del exports[nm]
+                declared.add(nm)
 
-    def enclosing_class(nid):
-        while nid is not None and nid not in class_ids:
-            nid = owner.get(nid)
-        return nid
+    def this_class(sid):
+        """(class, static) whose instance or constructor `this` is at scope `sid`: the nearest
+        function that is not an arrow must be a method of a class (any other has its own `this`);
+        an arrow in a class field body sees the instance."""
+        while sid is not None:
+            kind = scopes[sid].get("kind")
+            if kind == "method_definition":
+                nid = scopes[sid].get("def")
+                cls = owner.get(nid)
+                return (cls, nid in static_ids) if cls in class_ids else (None, False)
+            if kind is not None and kind != "arrow_function":
+                return None, False
+            sid = scopes[sid]["parent"]
+        return None, False
 
     broken = is_ts and _has_error(_root(tree))
     for caller, sid, nm, q in calls:  # resolve within-file calls only
         if not is_ts:
             tgt = defs_by_name.get(nm)
         elif q is _THIS:
-            cls = enclosing_class(caller)
-            tgt = members.get((cls, nm)) if cls is not None else None
+            cls, static = this_class(sid)
+            tgt = members.get((cls, nm, static)) if cls is not None else None
             if tgt is None and broken:
                 tgt = defs_by_name.get(nm)
+        elif q is _EXPR:
+            # any function of the file the expression may yield: the by-name match
+            v = look(sid, nm)
+            tgt = v if isinstance(v, str) else (defs_by_name.get(nm) if v is _MISSING else None)
         elif q is _MEMBER:
-            # `x.f()` names a method, never a plain function; a damaged tree keeps the name match
-            tgt = defs_by_name.get(nm) if broken or not is_ts else methods.get(nm)
+            # `x.y.f()`, `g().f()`: an object the file cannot see; a damaged tree keeps the name match
+            tgt = defs_by_name.get(nm) if broken or not is_ts else None
         elif q is None:
             v = look(sid, nm)
             if v is _MISSING and broken and nm not in bind and nm not in _RESERVED:
@@ -726,12 +771,12 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         elif q in ns:
             continue  # `ns.f()` is the imported module's f
         elif look(sid, q) in class_ids:
-            tgt = members.get((look(sid, q), nm))  # a static member: `Groups.key()`
+            tgt = members.get((look(sid, q), nm, True))  # a static member: `Groups.key()`
         elif look(sid, q) is not _MISSING:
             continue  # `obj.f()`: a method of a local object, not a function of this file
         else:
-            # a method of something not bound in the file
-            tgt = defs_by_name.get(nm) if broken else methods.get(nm)
+            # a global or an object the file does not bind (`JSON.parse()`): nothing of this file
+            tgt = defs_by_name.get(nm) if broken else None
         if tgt and tgt != caller:
             edges.append({"source": caller, "target": tgt, "relation": "calls",
                           "confidence": "INFERRED", "confidence_score": 0.8})
@@ -756,6 +801,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         # is not a local that `export { f }` could name
         local_defs = {nm: v for nm, v in scopes[0]["names"].items() if isinstance(v, str)}
         frag["xref"] = {"rel": rel, "exports": exports, "alias": alias, "locals": local_defs,
-                        "declared": sorted(declared),
+                        "declared": sorted(declared), "default_expr": default_expr,
+                        "star_ext": star_ext,
                         "imported": bind, "reexp": reexp, "star": star, "pending": pending}
     return frag

@@ -56,7 +56,7 @@ _NOT_FOUND = None
 _AMBIGUOUS = object()
 _VALUE = object()  # exported, but not a function definition (a constant, a namespace object)
 _MAX_SCC_STEPS = 200_000  # path-dependent evaluation inside one strongly connected component
-_MAX_CYCLE_STEPS = 2_000_000  # all such evaluations of one build together
+_MAX_CYCLE_STEPS = 2_000_000  # all such evaluations of one component together
 
 
 class _ExportIndex:
@@ -79,11 +79,10 @@ class _ExportIndex:
     def __init__(self, xrefs: dict):
         self.x = xrefs
         self.memo: dict[tuple, object] = {}
-        self.cycle_budget = _MAX_CYCLE_STEPS
 
     def lookup(self, rel: str, name: str):
         hit = self._resolve((rel, name))
-        return None if hit is _AMBIGUOUS or hit is _VALUE else hit
+        return hit[0] if isinstance(hit, tuple) else None
 
     def _explicit(self, x: dict, name: str) -> bool:
         return (name in x["exports"] or name in x["alias"] or name in x["reexp"]
@@ -96,12 +95,16 @@ class _ExportIndex:
         x = self.x.get(rel)
         if x is None:
             return ("done", _NOT_FOUND)
+        # an answer is (def id, binding): two exports name the same binding (ES ResolveExport) only
+        # when they lead to the same module's same local, so `export default f` (its own
+        # *default* binding) and `export { f }` stay two bindings of one function
         if name in x["exports"]:
-            return ("done", x["exports"][name])
+            return ("done", (x["exports"][name], (rel, "*default*" if name == "default" else name)))
         if name in x["alias"]:
             local = x["alias"][name]
             if local in x["locals"]:
-                return ("done", x["locals"][local])
+                own = "*default*" if name == "default" and x.get("default_expr") else local
+                return ("done", (x["locals"][local], (rel, own)))
             if local in x["imported"]:
                 return ("one", tuple(x["imported"][local]))
             return ("done", _VALUE)  # `const f = 1; export { f }`: a value, not a function
@@ -113,6 +116,8 @@ class _ExportIndex:
             return ("done", _NOT_FOUND)
         # through `export *`: breadth-first over the star graph (each file once) to the files
         # that provide the name explicitly
+        if x.get("star_ext"):
+            return ("done", _AMBIGUOUS)  # `export * from` a package: it may provide the name too
         providers, seen, queue = [], {rel}, deque(x["star"])
         while queue:
             t = queue.popleft()
@@ -124,6 +129,8 @@ class _ExportIndex:
                 continue
             if self._explicit(xt, name):
                 providers.append((t, name))
+            elif xt.get("star_ext"):
+                return ("done", _AMBIGUOUS)
             else:
                 queue.extend(xt["star"])
         return ("star", providers)
@@ -139,7 +146,7 @@ class _ExportIndex:
             return _AMBIGUOUS
         hits = []
         for h in found:
-            if h is not _NOT_FOUND and not any(h is k for k in hits):
+            if h is not _NOT_FOUND and not any(h is k or h == k for k in hits):
                 hits.append(h)
         return _AMBIGUOUS if len(hits) > 1 else (hits[0] if hits else _NOT_FOUND)
 
@@ -159,6 +166,7 @@ class _ExportIndex:
         sccs: list = []
         counter = 0
         work = [(key, 0)]
+        open_deps: dict = {}
         while work:
             k, i = work.pop()
             if i == 0:
@@ -167,7 +175,8 @@ class _ExportIndex:
                 counter += 1
                 stack.append(k)
                 on_stack.add(k)
-            deps = [d for d in self._deps(plans[k]) if d not in self.memo]
+                open_deps[k] = [d for d in self._deps(plans[k]) if d not in self.memo]
+            deps = open_deps[k]
             if i < len(deps):
                 work.append((k, i + 1))
                 d = deps[i]
@@ -195,22 +204,25 @@ class _ExportIndex:
                 k = comp[0]
                 self.memo[k] = self._combine(plans[k], [self.memo[d] for d in self._deps(plans[k])])
                 continue
+            # one budget per component, spent in a fixed key order: the answers never depend on
+            # which files or queries came first
+            shared = [_MAX_CYCLE_STEPS]
             for k in sorted(comp, key=repr):
-                self.memo[k] = self._within(k, members, plans)
+                self.memo[k] = self._within(k, members, plans, shared)
         return self.memo[key]
 
-    def _within(self, start, members: set, plans: dict):
+    def _within(self, start, members: set, plans: dict, shared: list):
         """The answer for `start` entered from outside its cycle: a depth-first search of the
         component in which a key met again on the path is nothing for that path only. Keys
-        outside the component already have answers. Bounded per key and per build: a
+        outside the component already have answers. Bounded per key and per component: a
         pathological component gives an unknown answer (no edge) rather than an exponential search."""
         budget = _MAX_SCC_STEPS
         path = {start}
         frames = [[start, self._deps(plans[start]), []]]
         while frames:
             budget -= 1
-            self.cycle_budget -= 1
-            if budget < 0 or self.cycle_budget < 0:
+            shared[0] -= 1
+            if budget < 0 or shared[0] < 0:
                 return _AMBIGUOUS
             k, deps, found = frames[-1]
             if len(found) < len(deps):

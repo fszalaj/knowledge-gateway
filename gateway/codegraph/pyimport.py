@@ -30,6 +30,7 @@ _SAFE_READS = frozenset({"print", "len", "list", "tuple", "set", "sorted", "str"
 _SCRIPT = "<script>"
 END = (1 << 30, 0)  # a position after every statement
 _OUTSIDE = "<outside the repository>"
+_OBJECT = "<path object>"  # an entry the import system skips, though it holds a place in the list
 
 
 def _path_values(node, rel: str, env: dict, files: set = frozenset(), dirs: set = frozenset(),
@@ -117,9 +118,11 @@ _STR_MAKERS = frozenset({"str", "fspath", "dirname", "join", "abspath", "realpat
                          "expanduser", "getcwd"})
 
 
-def _entry_kind(expr, assigns: list, depth: int = 0) -> str:
+def _entry_kind(expr, assigns: list, depth: int = 0, memo: dict | None = None) -> str:
     """Whether a `sys.path` entry is a string ("str"), a path object the import system skips
-    ("object") or unknown ("?"). A name is what every assignment of it gives."""
+    ("object") or unknown ("?"). A name is what every assignment of it gives (each name worked
+    out once; a name that depends on itself is unknown)."""
+    memo = {} if memo is None else memo
     if depth > 20:
         return "?"
     if isinstance(expr, ast.Constant):
@@ -146,11 +149,16 @@ def _entry_kind(expr, assigns: list, depth: int = 0) -> str:
             return "str"
         return "?"
     if isinstance(expr, ast.IfExp):
-        a, b = _entry_kind(expr.body, assigns, depth + 1), _entry_kind(expr.orelse, assigns, depth + 1)
+        a = _entry_kind(expr.body, assigns, depth + 1, memo)
+        b = _entry_kind(expr.orelse, assigns, depth + 1, memo)
         return a if a == b else "?"
     if isinstance(expr, ast.Name):
-        kinds = {_entry_kind(v, assigns, depth + 1) for _, name, v, _, _ in assigns if name == expr.id}
-        return kinds.pop() if len(kinds) == 1 else "?"
+        if expr.id not in memo:
+            memo[expr.id] = "?"  # while it is being worked out
+            kinds = {_entry_kind(v, assigns, depth + 1, memo) for _, name, v, _, _ in assigns
+                     if name == expr.id and not (isinstance(v, ast.Name) and v.id == expr.id)}
+            memo[expr.id] = kinds.pop() if len(kinds) == 1 else "?"
+        return memo[expr.id]
     return "?"
 
 
@@ -260,7 +268,10 @@ def always_run(tree) -> set:
     stack = [tree]
     while stack:
         x = stack.pop()
-        if isinstance(x, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(x, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)) or (
+                isinstance(x, ast.ClassDef) and id(x) in runs):
+            # a function body runs whenever the function does; a class body only when its class
+            # statement surely runs
             runs.update(id(st) for st in x.body)
             stack.extend(x.body)
             continue
@@ -474,8 +485,8 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
             dynamic = True  # inside `x and ...`, `... if c else ...` or another expression
         kind = _entry_kind(c.args[-1], assigns)
         if kind == "object":
-            continue  # a Path object: the import system skips entries that are not strings
-        if kind != "str":
+            vals = [_OBJECT]  # a Path object: never searched, but later indexes count it
+        elif kind != "str":
             dynamic = True
         if not vals and isinstance(c.args[-1], ast.Constant) and isinstance(c.args[-1].value, str) \
                 and c.args[-1].value.startswith("/"):
@@ -576,6 +587,9 @@ def package_binds(tree) -> tuple:
             elif isinstance(st, (ast.With, ast.AsyncWith)):
                 visit(st.body, sure)
             elif isinstance(st, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+                if isinstance(st, (ast.For, ast.AsyncFor)):
+                    bind_maybe = targets([st.target])  # bound only when the loop runs at all
+                    maybe.update(n for n in bind_maybe if n not in names)
                 visit(st.body, False)
                 visit(st.orelse, False)
             elif isinstance(st, (ast.Try, getattr(ast, "TryStar", ast.Try))):
@@ -662,8 +676,11 @@ def import_is_dynamic(edits: dict, fn, run_known: bool = False, maybe_loaded: bo
     return any(o[4] is None and o[0] > born for o in edits.get("ops", []))
 
 
-def find_module(dotted: str, order, files: set, dirs: set) -> str | None:
-    """The file `import dotted` loads under `order`, or None if no tracked file is it."""
+def find_module(dotted: str, order, files: set, dirs: set, later=None) -> str | None:
+    """The file `import dotted` loads under `order`, or None if no tracked file is it. `later` is
+    the search path at the import itself when the top-level name was loaded earlier under
+    `order`: a namespace package recomputes its portions from the current path, a regular
+    package keeps its directory."""
     parts = [p for p in dotted.split(".") if p]
     if not parts:
         return None
@@ -674,6 +691,18 @@ def find_module(dotted: str, order, files: set, dirs: set) -> str | None:
 
     def j(*a):
         return pp.join(*[x for x in a if x]) if any(a) else ""
+
+    def namespace(where: list) -> bool:
+        for d in where:
+            base = j(d, parts[0])
+            if f"{base}/__init__.py" in files or f"{base}.py" in files:
+                return False
+        return any(j(d, parts[0]) in dirs for d in where)
+
+    if later is not None and len(parts) > 1 and namespace(entries):
+        now = [d for d, ahead in later if ahead or not std]
+        if namespace(now):
+            entries = now
 
     def find(portions: list, rest: list) -> str | None:
         """CPython's PathFinder over `portions` (a package's __path__): the first portion holding

@@ -92,8 +92,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             is_class.add(id(n))
         elif isinstance(n, (*_FUNC, ast.Lambda)):
             is_func.add(id(n))
-        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp)):
-            immediate.add(id(n))
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.ClassDef)):
+            immediate.add(id(n))  # a class body runs where the class statement stands
         # Evaluated where the def or comprehension stands: decorators, default values, annotations,
         # class bases and keywords, and a comprehension's first iterable. The rest is inside.
         outer: list = list(getattr(n, "decorator_list", []))
@@ -166,6 +166,10 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         """`pyimport.load_point` for an import node."""
         return pyimport.load_point(path_edits, loads, (n.lineno, n.col_offset), function_of(sc), dotted)
 
+    def own(n, sc) -> tuple:
+        """(position, function, run_at) of the import node itself, for a namespace reused later."""
+        return pyimport.load_point(path_edits, {}, (n.lineno, n.col_offset), function_of(sc), "")[:3]
+
     # Bindings in source order: within one scope a later binding replaces an earlier one, so a
     # call sees the last binding above it there (and nested scopes, running later, the last one).
     # A binding inside an `except` body is the fallback branch: it counts only inside that body.
@@ -224,7 +228,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             for a in n.names:
                 at = when(n, sc, a.name)
                 dyn = bool(resolver) and resolver.import_is_dynamic(rel, at[1], at[3], at[4], at[5])
-                r = resolver.resolve_py_abs(a.name, rel, *at[:3]) if resolver else None
+                r = resolver.resolve_py_abs(a.name, rel, *at[:3], use=own(n, sc) if at[5] else None) \
+                    if resolver else None
                 _imp(f"module:{r}" if r else f"extmodule:{a.name.split('.')[0]}", dyn)
                 name = a.asname or a.name.split(".")[0]
                 if r and (a.asname or "." not in a.name):
@@ -236,22 +241,26 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         elif isinstance(n, ast.ImportFrom):
             at = when(n, sc, n.module or "") if not n.level else ((n.lineno, n.col_offset), None, None, True, False, None)
             dyn = bool(resolver) and not n.level and resolver.import_is_dynamic(rel, at[1], at[3], at[4], at[5])
+            use = own(n, sc) if at[5] else None
             at = at[:3]
             names = [al.name for al in n.names]
-            resolved = (resolver.resolve_py_from(rel, n.module, n.level or 0, names, *at)
+            unsure_names: list = []
+            resolved = (resolver.resolve_py_from(rel, n.module, n.level or 0, names, *at, uncertain=unsure_names,
+                                                 use=use)
                         if resolver else [])
+            dyn = dyn or bool(unsure_names)  # a package attribute or its submodule: run time decides
             if resolved:
                 for r in resolved:
                     _imp(f"module:{r}", dyn)
             elif n.module:  # unresolved (or no resolver): external top-level, as before
                 _imp(f"extmodule:{n.module.split('.')[0]}", dyn)
-            pkg = resolver.resolve_py_from(rel, n.module, n.level or 0, [], *at) if resolved else []
+            pkg = resolver.resolve_py_from(rel, n.module, n.level or 0, [], *at, use=use) if resolved else []
             pkg = pkg[0] if pkg else None
             for al in n.names:
                 if al.name == "*":
                     continue
                 name = al.asname or al.name
-                one = resolver.resolve_py_from(rel, n.module, n.level or 0, [al.name], *at) if resolved else []
+                one = resolver.resolve_py_from(rel, n.module, n.level or 0, [al.name], *at, use=use) if resolved else []
                 sub = next((r for r in one if r != pkg), None)  # `from pkg import submodule`
                 if sub:
                     ns.setdefault(sc, {})[name] = sub
@@ -264,8 +273,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                     ev(sc, name, "local", None, n)
         elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
             up = assigned_by.get(id(n))
-            if isinstance(up, ast.AnnAssign) and up.value is None and function_of(sc) is None:
-                continue  # `f: object` alone binds nothing outside a function
+            if isinstance(up, ast.AnnAssign) and up.value is None:
+                continue  # `f: object` alone binds no value: the name keeps what it had
             local.setdefault(sc, set()).add(n.id)
             src_name = alias_of.get(id(n))
             ev(sc, n.id, "alias" if src_name else "local", src_name, n)
@@ -298,22 +307,27 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         first = True
         while sc is not None:
             evs = sorted(events.get((sc, name), ()), key=lambda e: e[0]) if (first or sc not in is_class) else None
-            if evs:
-                if first:
-                    seen = [e for e in evs if e[0] < at and e[3] <= inside]
-                    if not seen:
-                        return ("local", None)  # bound later in this scope: not yet, or local
+            e = None
+            if evs and first:
+                seen = [x for x in evs if x[0] < at and x[3] <= inside]
+                if seen:
                     e = seen[-1]
-                else:
-                    early = [e for e in evs if not e[3] and e[4] and e[0] < cutoff] if (sc == 0 and cutoff) else []
-                    # a nested scope runs later: the scope's last unconditional binding (a rebinding
-                    # inside an if, try or test block is a temporary patch), else the last one
-                    plain = [e for e in evs if not e[3] and e[4]]
-                    e = (early or plain or [e for e in evs if not e[3]] or evs)[-1]
+                elif sc not in is_class:
+                    return ("local", None)  # bound later in this scope: not yet, or local
+                # a class body reads the enclosing name until it binds its own
+            elif evs:
+                early = [x for x in evs if not x[3] and x[4] and x[0] < cutoff] if (sc == 0 and cutoff) else []
+                # a nested scope runs later: the scope's last unconditional binding (a rebinding
+                # inside an if, try or test block is a temporary patch), else the last one
+                plain = [x for x in evs if not x[3] and x[4]]
+                e = (early or plain or [x for x in evs if not x[3]] or evs)[-1]
+            if e is not None:
                 if e[1] == "alias" and hops < 8:
                     return binding(sc, e[2], e[0], e[3], hops + 1)
                 return (e[1], e[2]) if e[1] != "alias" else ("local", None)
-            first = sc in immediate  # a comprehension runs here: its outer names as of this point
+            # a comprehension or class body runs where it stands: its outer names as of the call,
+            # but only along a chain of such scopes from the call itself
+            first = first and sc in immediate
             sc = scope_parent.get(sc)
         return None
 

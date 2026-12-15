@@ -644,6 +644,50 @@ _CPYTHON_CASES = {
          "scripts/pk/__init__.py": "", "scripts/pk/sub.py": "f = 1\n",
          "lib/pk/__init__.py": "", "lib/pk/sub.py": "f = 1\n"},
         ["scripts/run.py"], "scripts/run.py", "pk.sub", "scripts/pk/sub.py"),
+    "a class in a dead branch loads nothing": (
+        {"scripts/run.py": _LIB + "if False:\n    class A:\n        import h\nsys.path.insert(0, LIB)\nfrom h import f"
+                           + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", None),  # the dead import's own edge stays
+    "a Path object keeps its place in sys.path": (
+        {"scripts/run.py": _LIB + "sys.path.insert(0, Path(__file__).parent)\nsys.path.insert(1, LIB)\nimport h"
+                           + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+    "a namespace package follows the current path": (
+        {"scripts/run.py": _LIB + "import ns.a\nsys.path.insert(0, LIB)\nfrom ns.b import f" + _SHOW.format("ns.b"),
+         "scripts/ns/a.py": "", "scripts/ns/b.py": "f = 1\n", "lib/ns/b.py": "f = 1\n"},
+        ["scripts/run.py"], "scripts/run.py", "ns.b", "scripts/ns/b.py"),
+    "a name the package binds in some branches only": (
+        {"app/__init__.py": "import sys\nif len(sys.argv) > 1:\n    sub = 1\n", "app/sub.py": "",
+         "app/run.py": "import sys\nfrom . import sub" + _SHOW.format("app.sub")},
+        ["-c", "import app.run"], "app/run.py", "app.sub", None),
+    "a loop target in the package is its attribute": (
+        {"app/__init__.py": "for sub in [1]:\n    pass\n", "app/sub.py": "",
+         "app/run.py": "import sys\nfrom . import sub\nprint(sys.modules['app'].__file__)\n"},
+        ["-c", "import app.run"], "app/run.py", None, None),
+}
+
+# the cases whose edge the builder must mark `dynamic_path` (it may be the static guess); every
+# other case must resolve to CPython's file without the flag
+_CPYTHON_DYNAMIC = {
+    "a first load in a called function wins in another function",
+    "a first load in a function module code called wins over a later module import",
+    "a conditional expression with one unknown arm is not the known arm",
+    "a function called only under a condition did not load the module",
+    "an import that does not run does not load the module",
+    "a class in a dead branch loads nothing",
+    "a namespace package follows the current path",
+    "a name the package binds in some branches only",
+    "a loop target in the package is its attribute",
+    # a module reused after a later edit, an edit in a function, a conditional rebinding or an
+    # index whose place depends on the interpreter: run time decides, the static guess is flagged
+    "a deferred multi-name import is the cached module",
+    "a function's own insert runs after the module's",
+    "a global changed before the function is called",
+    "a loaded package keeps its own submodules",
+    "a module-level re-import is the cached module",
+    "an insert in an uncalled function does not affect another function",
+    "an unexecuted branch does not rebind",
+    "negative insert lands behind the script",
 }
 
 
@@ -659,10 +703,17 @@ def test_python_import_order_matches_cpython(tmp_path, case):
     inside = real.is_relative_to(tmp_path.resolve())  # else the standard library
     real = real.relative_to(tmp_path.resolve()).as_posix() if inside else None
     assert real != wrong
-    imp = _imports(build_graph(tmp_path))
+    links = [l for l in build_graph(tmp_path)["links"]
+             if l.get("relation") == "imports" and l["source"] == f"module:{importer}"]
+    flags = {l["target"]: bool(l.get("dynamic_path")) for l in links}
     if real:
-        assert (f"module:{importer}", f"module:{real}") in imp, (case, real)
-    assert (f"module:{importer}", f"module:{wrong}") not in imp, case
+        assert f"module:{real}" in flags, (case, real, flags)
+        assert flags[f"module:{real}"] is (case in _CPYTHON_DYNAMIC), (case, flags)
+    if wrong:
+        assert f"module:{wrong}" not in flags, (case, flags)
+    first_party = {t for t in flags if t.startswith("module:")}
+    if case not in _CPYTHON_DYNAMIC:  # nothing besides CPython's file (and the package it is in)
+        assert first_party <= {f"module:{real}"} | {t for t in first_party if t.endswith("/__init__.py")}, (case, flags)
 
 
 def test_python_imports_with_run_time_paths_are_flagged(tmp_path):
@@ -956,8 +1007,8 @@ def test_ts_value_export_lists_methods_and_reassigned_names(tmp_path):
     for i in range(3):  # a value and a function under one star name: ambiguous, no edge
         assert not any(s.startswith(f"typescript:u{i}.ts:") for s, _ in cross), i
     called = _calls(data)
-    assert ("typescript:cls.ts:go#L2", "typescript:cls.ts:key#L2") in called
-    assert ("typescript:cls.ts:go#L2", "typescript:cls.ts:key#L1") not in called
+    # an instance has no static `key`, and `this.key()` is never the top-level `key`
+    assert not any(s == "typescript:cls.ts:go#L2" for s, _ in called)
     assert ("typescript:cls.ts:run#L3", "typescript:cls.ts:key#L3") in called
     assert ("typescript:cls.ts:run#L3", "typescript:cls.ts:key#L2") not in called
     assert not any(s in ("typescript:cls.ts:useH#L6", "typescript:cls.ts:useG#L9") for s, _ in called)
@@ -972,6 +1023,89 @@ def test_exhausted_cycle_budget_gives_no_edge():
     xrefs = {"A": x(reexp={"f": ["B", "f"]}), "B": x(star=["A", "X"]), "X": x({"f": "id:X.f"}),
              "G": x({"f": "id:G.f"}), "top": x(star=["A", "G"])}
     assert b._ExportIndex(xrefs).lookup("top", "f") is None  # X's f and G's f: ambiguous
-    idx = b._ExportIndex(xrefs)
-    idx.cycle_budget = 0
-    assert idx.lookup("top", "f") is None    # A unknown, so not G's f either
+    old = b._MAX_SCC_STEPS
+    b._MAX_SCC_STEPS = 0
+    try:
+        assert b._ExportIndex(xrefs).lookup("top", "f") is None    # A unknown, so not G's f either
+    finally:
+        b._MAX_SCC_STEPS = old
+
+
+def test_ts_bindings_follow_es_semantics(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "live.mjs", "export let f = () => 1\nf = () => 2\n")
+    _write(tmp_path / "u1.mjs", "import { f } from './live.mjs'\nexport function run() { return f() }\n")
+    _write(tmp_path / "x.mjs", "export function f() { return 1 }\nexport default f\n")
+    _write(tmp_path / "y.mjs", "export { default as f } from './x.mjs'\n")
+    _write(tmp_path / "xy.mjs", "export * from './x.mjs'\nexport * from './y.mjs'\n")
+    _write(tmp_path / "u2.mjs", "import { f } from './xy.mjs'\nexport function run() { return f() }\n")
+    _write(tmp_path / "ext.mjs", "export * from './x.mjs'\nexport { sep as f } from 'node:path'\n")
+    _write(tmp_path / "u3.mjs", "import { f } from './ext.mjs'\nexport function run() { return f() }\n")
+    _write(tmp_path / "star.mjs", "export * from './x.mjs'\nexport * from 'some-package'\n")
+    _write(tmp_path / "u4.mjs", "import { f } from './star.mjs'\nexport function run() { return f() }\n")
+    _write(tmp_path / "t.ts", "export interface f { a: number }\n")
+    _write(tmp_path / "tx.ts", "export * from './t'\nexport * from './x.mjs'\n")
+    _write(tmp_path / "u5.ts", "import { f } from './tx'\nexport function run() { return f() }\n")
+    _write(tmp_path / "anon.mjs", "export default () => 42\n")
+    _write(tmp_path / "u6.mjs", "import g from './anon.mjs'\nexport function run() { return g() }\n")
+    _write(tmp_path / "cls.mjs",
+           "class A { f() { return 1 }\n  static f() { return 2 }\n"
+           "  go() { return this.f() }\n"
+           "  static sgo() { return this.f() }\n"
+           "  nested() { return function () { return this.f() } }\n"
+           "  arrow() { return () => this.f() } }\n"
+           "function parse() { return 0 }\n"
+           "export function p() { return JSON.parse('2') }\n"
+           "function h() { return 1 }\nexport function paren() { return (h)() }\n"
+           "let k = () => 1\n;[k] = [() => 2]\nexport function useK() { return k() }\n")
+    data = build_graph(tmp_path)
+    cross = _calls(data, "cross_file")
+    by = lambda f: {t for s, t in cross if s.startswith(f"javascript:{f}:") or s.startswith(f"typescript:{f}:")}
+    assert by("u1.mjs") == set()                                  # a live binding written again
+    assert by("u2.mjs") == set()                                  # two bindings under `*`: ambiguous
+    assert by("u3.mjs") == set()                                  # a package's export shadows `*`
+    assert by("u4.mjs") == set()                                  # a package's `*` may provide f
+    assert by("u5.ts") == {"javascript:x.mjs:f#L1"}               # a type has no run-time binding
+    assert by("u6.mjs") == {"javascript:anon.mjs:default#L1"}     # anonymous default export
+    called = _calls(data)
+    assert {t for s, t in called if s == "javascript:cls.mjs:go#L3"} == {"javascript:cls.mjs:f#L1"}
+    assert {t for s, t in called if s == "javascript:cls.mjs:sgo#L4"} == {"javascript:cls.mjs:f#L2"}
+    assert {t for s, t in called if s == "javascript:cls.mjs:arrow#L6"} == {"javascript:cls.mjs:f#L1"} \
+        or {t for s, t in called if s.startswith("javascript:cls.mjs:") and "#L6" in s} == {"javascript:cls.mjs:f#L1"}
+    assert not any(s.startswith("javascript:cls.mjs:nested") or s.startswith("javascript:cls.mjs:p#")
+                   for s, _ in called)
+    assert ("javascript:cls.mjs:paren#L10", "javascript:cls.mjs:h#L9") in called
+    assert not any(s == "javascript:cls.mjs:useK#L12" for s, _ in called)
+
+
+def test_cycle_answers_do_not_depend_on_query_order():
+    from gateway.codegraph import build as b
+    def x(exports=None, star=(), reexp=None):
+        return {"exports": exports or {}, "alias": {}, "locals": {}, "imported": {},
+                "reexp": reexp or {}, "star": list(star), "declared": [], "pending": []}
+    # two independent cycles A <-> B (to X.f) and P <-> Q (to Y.f), a budget only one could use up
+    xrefs = {"A": x(reexp={"f": ["B", "f"]}), "B": x(star=["A", "X"]), "X": x({"f": "id:X.f"}),
+             "P": x(reexp={"f": ["Q", "f"]}), "Q": x(star=["P", "Y"]), "Y": x({"f": "id:Y.f"})}
+    old = b._MAX_CYCLE_STEPS
+    b._MAX_CYCLE_STEPS = 12
+    try:
+        answers = set()
+        for order in (("A", "P"), ("P", "A")):
+            idx = b._ExportIndex(xrefs)
+            answers.add(tuple(sorted((r, str(idx.lookup(r, "f"))) for r in order)))
+        assert len(answers) == 1, answers
+    finally:
+        b._MAX_CYCLE_STEPS = old
+
+
+def test_python_class_bodies_and_annotations_bind_in_order(tmp_path):
+    _write(tmp_path / "scripts/h.py", "def f():\n    return 'H'\n")
+    _write(tmp_path / "scripts/l.py", "def f():\n    return 'L'\n")
+    _write(tmp_path / "scripts/cls.py", "from h import f\nclass A:\n    x = f()\nfrom l import f\n")
+    _write(tmp_path / "scripts/ann.py", "def g():\n    from h import f\n    f: object\n    return f()\n")
+    _write(tmp_path / "scripts/later.py", "class A:\n    def m(self):\n        return k()\ndef k():\n    return 1\n")
+    data = build_graph(tmp_path)
+    assert ("pymethod:scripts/later.py:A.m", "pyfunc:scripts/later.py:k") in _calls(data)  # a method runs later
+    cross = _calls(data, "cross_file")
+    assert {t for s, t in cross if s.startswith("module:scripts/cls.py")} == {"pyfunc:scripts/h.py:f"}
+    assert ("pyfunc:scripts/ann.py:g", "pyfunc:scripts/h.py:f") in cross
