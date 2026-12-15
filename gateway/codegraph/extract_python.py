@@ -137,55 +137,49 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             sc = scope_parent.get(sc)
         return mod
 
+    files = dirs = frozenset()
+    edit_source = ("sys" in source and "path" in source) or "addsitedir" in source
+    if resolver is not None and edit_source:
+        files, dirs = resolver.disk_tree()
+    path_edits = pyimport.sys_path_ops(tree, rel, files, dirs, complete=edit_source)
     if resolver is not None:
-        if ("sys" in source and "path" in source) or "addsitedir" in source:  # decided on the real tree
-            files, dirs = resolver.disk_tree()
-            resolver.set_search_dirs(rel, pyimport.sys_path_ops(tree, rel, files, dirs, complete=True))
-    bind: dict[int, dict[str, list]] = {}   # scope -> local name -> [target rel, imported name]
-    ns: dict[int, dict[str, str]] = {}      # scope -> local module alias -> target rel
-    local: dict[int, set[str]] = {}         # scope -> every other name bound there
-    def function_of(sc: int):  # the innermost function or lambda running scope `sc`
+        resolver.set_search_dirs(rel, path_edits)
+    loads, runs = pyimport.import_loads(tree), pyimport.always_run(tree)
+    first_call = path_edits["calls"]
+
+    def function_of(sc: int):
         while sc not in (None, 0):
             if sc in is_func:
                 return sc
             sc = scope_parent.get(sc)
         return None
 
-    # sys.modules: once a top-level package or module is loaded, a later import of it or of
-    # anything below it gets that same one back (submodules are searched in its directory),
-    # whatever sys.path says by then. So an import resolves where its top-level name first loaded.
-    # An import that may not run (a branch, a loop, `try`) is only a possible load.
-    loads = pyimport.import_loads(tree)
-    no_edits: dict = {}
-    if resolver is not None:
-        no_edits = resolver.edits_of(rel)
-    path_edits = no_edits or {"calls": pyimport.first_calls(tree, pyimport._function_of(tree)), "unknown": set()}
-    runs = pyimport.always_run(tree) if path_edits.get("ops") else None
-    first_call = path_edits["calls"]
-
     def when(n, sc, dotted: str) -> tuple:
-        """`pyimport.load_point` for an import node."""
-        return pyimport.load_point(path_edits, loads, (n.lineno, n.col_offset), function_of(sc), dotted)
+        regular = None
+        if resolver is not None and path_edits["ops"]:
+            def regular(prefix, pos, fn, at):
+                return resolver.resolve_py_abs(prefix, rel, pos, fn, at)
+        return pyimport.load_point(path_edits, loads, pyimport._pos(n), function_of(sc), dotted, regular)
 
-    def reuse(dotted: str, at: tuple):
-        """`reused` for `import_is_dynamic`: only a namespace package's search path follows a later
-        path edit; a regular package or module already loaded keeps its directory."""
-        if at[5] is None or resolver is None:
-            return at[5]
-        top = resolver.resolve_py_abs(dotted.split(".")[0], rel, *at[:3])
-        return None if top else at[5]
+    def options(n, sc, at):
+        use = when(n, sc, "")[:3] if at[5] else None
+        cached = ""
+        if use and resolver is not None:
+            hit = resolver.resolve_py_abs(at[5][2], rel, *at[:3])
+            cached = at[5][2] if hit else ""
+        return {"use": use, "cached": cached}
 
-    def own(n, sc) -> tuple:
-        """(position, function, run_at) of the import node itself, for a namespace reused later."""
-        return pyimport.load_point(path_edits, {}, (n.lineno, n.col_offset), function_of(sc), "")[:3]
-
-    def dynamic(n, dotted, at) -> bool:
-        return bool(resolver) and ((runs is not None and id(n) not in runs) or resolver.import_is_dynamic(
-            rel, at[1], at[3], at[4], reuse(dotted, at), at[2]))
+    def dynamic(n, sc, dotted, at) -> bool:
+        own = when(n, sc, "")
+        reused = at[5]
+        if reused and resolver is not None and resolver.resolve_py_abs(dotted.split(".")[0], rel, *at[:3]):
+            reused = None
+        return id(n) not in runs or pyimport.import_is_dynamic(
+            path_edits, own[1], own[3], at[4], reused, own[2], pos=own[0], dotted=dotted)
 
     # Bindings in source order: within one scope a later binding replaces an earlier one, so a
     # call sees the last binding above it there (and nested scopes, running later, the last one).
-    # A binding inside an `except` body is the fallback branch: it counts only inside that body.
+    # Conditional writes can hide a previous binding.
     handlers_of: dict[int, frozenset] = {}
     for h in ast.walk(tree):
         if isinstance(h, ast.ExceptHandler):
@@ -205,7 +199,17 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         stmt_of[id(x)] = holder
         todo.extend((y, holder) for y in ast.iter_child_nodes(x))
 
+    dead = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.If) and isinstance(n.test, ast.Constant):
+            unused = n.orelse if n.test.value else n.body
+            dead.update(id(x) for st in unused for x in ast.walk(st))
+
     def ev(sc: int, name: str, kind: str, value, node) -> None:
+        if id(node) in dead:
+            if sc not in is_func:
+                return
+            kind, value = "unbound", None
         at = (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
         if isinstance(node, (*_FUNC, ast.ClassDef)):
             at = (node.end_lineno, node.end_col_offset)  # bound after decorators, defaults and body
@@ -227,78 +231,83 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                         assigned_by[id(y)] = x
     for st in tree.body:
         if isinstance(st, (*_FUNC, ast.ClassDef)):
-            ev(0, st.name, "def" if isinstance(st, _FUNC) else "local", st.name, st)
-    # `g = f`: g is whatever f is at that point (followed when a call resolves g)
-    alias_of: dict[int, str] = {}
-    for x in ast.walk(tree):
-        if isinstance(x, ast.Assign) and len(x.targets) == 1 and isinstance(x.targets[0], ast.Name) \
-                and isinstance(x.value, ast.Name):
-            alias_of[id(x.targets[0])] = x.value.id
-
+            ev(0, st.name, "def" if isinstance(st, _FUNC) else "class", st.name, st)
     for n in ast.walk(tree):
         sc = scope_of(n)
         if isinstance(n, ast.Import):
             for a in n.names:
                 at = when(n, sc, a.name)
-                dyn = dynamic(n, a.name, at)
-                r = resolver.resolve_py_abs(a.name, rel, *at[:3], use=own(n, sc) if at[5] else None) \
-                    if resolver else None
+                dyn = dynamic(n, sc, a.name, at)
+                r = resolver.resolve_py_abs(a.name, rel, *at[:3], **options(n, sc, at)) if resolver else None
                 _imp(f"module:{r}" if r else f"extmodule:{a.name.split('.')[0]}", dyn)
                 name = a.asname or a.name.split(".")[0]
-                if r and (a.asname or "." not in a.name):
-                    ns.setdefault(sc, {})[name] = r
+                if r and not dyn and (a.asname or "." not in a.name):
                     ev(sc, name, "ns", r, n)
                 else:
-                    local.setdefault(sc, set()).add(name)
                     ev(sc, name, "local", None, n)
         elif isinstance(n, ast.ImportFrom):
-            at = when(n, sc, n.module or "") if not n.level else ((n.lineno, n.col_offset), None, None, True, False, None)
-            dyn = not n.level and dynamic(n, n.module or "", at)
-            use = own(n, sc) if at[5] else None
-            at = at[:3]
+            dotted = n.module or ""
+            at = when(n, sc, dotted if not n.level else "")
+            dyn = dynamic(n, sc, dotted, at)
+            absolute = dotted
+            if n.level:
+                base = rel.split("/")[:-n.level]
+                absolute = ".".join([*base, *dotted.split(".")]).strip(".")
+
+            def loaded(name):
+                if not absolute or any(pyimport._before(path_edits, p, f, pyimport._pos(n),
+                                                          function_of(sc), when(n, sc, "")[2], possible=True)
+                                       for p, f in path_edits["resets"]):
+                    return False
+                return pyimport._loaded_submodule(path_edits, loads, pyimport._pos(n),
+                                                  function_of(sc), f"{absolute}.{name}")
+
+            def sublookup(name):
+                sub = f"{dotted}.{name}"
+                sub_at = when(n, sc, sub)
+                return resolver.resolve_py_abs(sub, rel, *sub_at[:3], **options(n, sc, sub_at))
+
+            opts = options(n, sc, at)
+            if not n.level:
+                opts["sublookup"] = sublookup
             names = [al.name for al in n.names]
-            unsure_names: list = []
-            resolved = (resolver.resolve_py_from(rel, n.module, n.level or 0, names, *at, uncertain=unsure_names,
-                                                 use=use)
+            unsure: list = []
+            resolved = (resolver.resolve_py_from(rel, n.module, n.level, names, *at[:3],
+                                                 uncertain=unsure, loaded=loaded, **opts)
                         if resolver else [])
-            dyn = dyn or bool(unsure_names)  # a package attribute or its submodule: run time decides
+            dyn = dyn or bool(unsure)
             if resolved:
                 for r in resolved:
                     _imp(f"module:{r}", dyn)
-            elif n.module:  # unresolved (or no resolver): external top-level, as before
+            elif n.module:
                 _imp(f"extmodule:{n.module.split('.')[0]}", dyn)
-            pkg = resolver.resolve_py_from(rel, n.module, n.level or 0, [], *at, use=use) if resolved else []
+            pkg = resolver.resolve_py_from(rel, n.module, n.level, [], *at[:3], **opts) if resolved and not dyn else []
             pkg = pkg[0] if pkg else None
             for al in n.names:
                 if al.name == "*":
                     continue
                 name = al.asname or al.name
-                one = resolver.resolve_py_from(rel, n.module, n.level or 0, [al.name], *at, use=use) if resolved else []
-                sub = next((r for r in one if r != pkg), None)  # `from pkg import submodule`
+                one = (resolver.resolve_py_from(rel, n.module, n.level, [al.name], *at[:3],
+                                                loaded=loaded, **opts) if resolved and not dyn else [])
+                sub = next((r for r in one if r != pkg), None)
                 if sub:
-                    ns.setdefault(sc, {})[name] = sub
                     ev(sc, name, "ns", sub, n)
                 elif pkg:
-                    bind.setdefault(sc, {})[name] = [pkg, al.name]
                     ev(sc, name, "bind", [pkg, al.name], n)
-                else:  # an external import still hides an outer binding of the same name
-                    local.setdefault(sc, set()).add(name)
+                else:
                     ev(sc, name, "local", None, n)
-        elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
             up = assigned_by.get(id(n))
             if isinstance(up, ast.AnnAssign) and up.value is None:
-                continue  # `f: object` alone binds no value: the name keeps what it had
-            local.setdefault(sc, set()).add(n.id)
-            src_name = alias_of.get(id(n))
-            ev(sc, n.id, "alias" if src_name else "local", src_name, n)
+                if sc in is_func:
+                    ev(sc, n.id, "unbound", None, n)
+                continue
+            ev(sc, n.id, "local", None, n)
         elif isinstance(n, ast.arg):
-            local.setdefault(scope_of(n), set()).add(n.arg)
             ev(scope_of(n), n.arg, "local", None, n)
         elif isinstance(n, ast.ExceptHandler) and n.name:  # `except E as f`
-            local.setdefault(sc, set()).add(n.name)
             ev(sc, n.name, "local", None, n)
         elif isinstance(n, (*_FUNC, ast.ClassDef)) and sc != 0:
-            local.setdefault(sc, set()).add(n.name)
             ev(sc, n.name, "local", None, n)
 
     top_fn_scope = {id(d) for d in tree.body if isinstance(d, _FUNC)}
@@ -311,33 +320,27 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             sc = scope_parent.get(sc)
         return None
 
-    def binding(sc: int, name: str, at: tuple, inside: frozenset = frozenset(), hops: int = 0):
+    def binding(sc: int, name: str, at: tuple, inside: frozenset = frozenset()):
         """(kind, value) of the binding `name` has at position `at` in scope `sc`: in the call's
         own scope the last one above it; in an enclosing scope (class bodies skipped) the last one
-        before module code first calls the function, else its last unconditional one; an alias
-        `g = f` is followed. None when nothing in the file binds it there."""
+        before the first proven call, else its last unconditional binding."""
         cutoff = module_cutoff(sc)
-        first = True
+        root, first = sc, True
         while sc is not None:
-            evs = sorted(events.get((sc, name), ()), key=lambda e: e[0]) if (first or sc not in is_class) else None
-            e = None
-            if evs and first:
-                seen = [x for x in evs if x[0] < at and x[3] <= inside]
-                if seen:
-                    e = seen[-1]
-                elif sc not in is_class:
-                    return ("local", None)  # bound later in this scope: not yet, or local
-                # a class body reads the enclosing name until it binds its own
-            elif evs:
-                early = [x for x in evs if not x[3] and x[4] and x[0] < cutoff] if (sc == 0 and cutoff) else []
-                # a nested scope runs later: the scope's last unconditional binding (a rebinding
-                # inside an if, try or test block is a temporary patch), else the last one
-                plain = [x for x in evs if not x[3] and x[4]]
-                e = (early or plain or [x for x in evs if not x[3]] or evs)[-1]
-            if e is not None:
-                if e[1] == "alias" and hops < 8:
-                    return binding(sc, e[2], e[0], e[3], hops + 1)
-                return (e[1], e[2]) if e[1] != "alias" else ("local", None)
+            evs = sorted(events.get((sc, name), ()), key=lambda e: e[0]) if (sc == root or sc not in is_class) else None
+            has_local = bool(evs) and sc in is_func
+            evs = [x for x in evs or () if x[1] != "unbound"]
+            if has_local and not evs:
+                return ("local", None)
+            if evs:
+                until = at if first else (cutoff if sc == 0 and cutoff else pyimport.END)
+                e = next((x for x in reversed(evs) if x[0] < until), None)
+                if e is not None:
+                    if not e[4] or not e[3] <= inside:
+                        return ("local", None)
+                    return e[1], e[2]
+                if sc not in is_class:
+                    return ("local", None)
             # a comprehension or class body runs where it stands: its outer names as of the call,
             # but only along a chain of such scopes from the call itself
             first = first and sc in immediate
@@ -357,24 +360,10 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             for st in h.body:  # also lambdas and comprehensions run inside the handler
                 for x in ast.walk(st):
                     handler_names.setdefault(id(x), set()).add(h.name)
-    # With `from __future__ import annotations` an annotation is a string, never evaluated.
-    unevaluated: set[int] = set()
-    if any(isinstance(st, ast.ImportFrom) and st.module == "__future__"
-           and any(a.name == "annotations" for a in st.names) for st in tree.body):
-        for x in ast.walk(tree):
-            notes = []
-            if isinstance(x, _FUNC) and x.returns is not None:
-                notes.append(x.returns)
-            if isinstance(x, ast.arg) and x.annotation is not None:
-                notes.append(x.annotation)
-            if isinstance(x, ast.AnnAssign):
-                notes.append(x.annotation)
-            for a in notes:
-                unevaluated.update(id(y) for y in ast.walk(a))
-    # A local variable's annotation (`x: f() = 1` in a function) is never evaluated.
-    for x in ast.walk(tree):
-        if isinstance(x, ast.AnnAssign) and function_of(scope_of(x)) is not None:
-            unevaluated.update(id(y) for y in ast.walk(x.annotation))
+    annotations = [note for x in ast.walk(tree)
+                   if (note := x.returns if isinstance(x, _FUNC)
+                       else x.annotation if isinstance(x, (ast.arg, ast.AnnAssign)) else None) is not None]
+    unevaluated = {id(n) for note in annotations for n in ast.walk(note)}
     for c in ast.walk(tree):
         if not isinstance(c, ast.Call) or id(c) in unevaluated:
             continue
@@ -401,7 +390,16 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     top = {nd["label"]: nd["id"] for nd in nodes
            if nd["type"] in ("function", "class") and nd["id"].split(":", 1)[0] in ("pyfunc", "pyclass")}
     # Python has no export list: every top-level name and every module-level import is importable.
-    xref = {"rel": rel, "exports": dict(top), "alias": {}, "locals": top,
-            "imported": dict(bind.get(0, {})), "reexp": dict(bind.get(0, {})),
+    exported = {}
+    imported = {}
+    for sc, name in events:
+        if sc == 0:
+            b = binding(0, name, pyimport.END)
+            if b and b[0] == "bind":
+                imported[name] = b[1]
+            elif b and b[0] in ("def", "class") and name in top:
+                exported[name] = top[name]
+    xref = {"rel": rel, "exports": exported, "alias": {}, "locals": exported,
+            "imported": imported, "reexp": imported,
             "star": [], "pending": pending}
     return {"nodes": nodes, "edges": edges, "xref": xref}

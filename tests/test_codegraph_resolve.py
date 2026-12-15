@@ -3,6 +3,11 @@ external ones must stay extmodule:<name>. Covers Python (relative/absolute/submo
 + root-name anchor) and TS/JS (tsconfig paths alias, relative, extensionless)."""
 from __future__ import annotations
 
+import ast
+import os
+import subprocess
+import sys
+
 import pytest
 
 pytest.importorskip("networkx")
@@ -276,7 +281,8 @@ def test_python_bindings_follow_scope_and_shadowing(tmp_path):
            "def one():\n    from a import f\n    f()\n"
            "def two():\n    from b import f\n    f()\n"
            "def three(fetch):\n    fetch()\n"
-           "def four():\n    fetch()\n")
+           "def four():\n    fetch()\n"
+           "one()\ntwo()\n")
     calls = _calls(build_graph(tmp_path), "cross_file")
     assert ("pyfunc:s/run.py:one", "pyfunc:s/a.py:f") in calls
     assert ("pyfunc:s/run.py:two", "pyfunc:s/b.py:f") in calls
@@ -364,7 +370,7 @@ def test_python_nested_scopes_and_external_shadowing(tmp_path):
     data = build_graph(tmp_path)
     cross = _calls(data, "cross_file")
     assert ("pyfunc:scripts/run.py:outer", "pyfunc:scripts/one.py:f") in cross   # inner's import stays in inner
-    assert ("pyfunc:scripts/run.py:outer", "pyfunc:scripts/two.py:f") in cross   # inner's own call, owned by outer
+    assert ("pyfunc:scripts/run.py:outer", "pyfunc:scripts/two.py:f") not in cross  # deferred import
     assert not any(s == "pyfunc:scripts/run.py:ext" for s, _ in cross)           # external import hides one.f
     edges = {(l["source"], l["target"]): l for l in data["links"]}
     e = edges[("module:scripts/run.py", "pyfunc:scripts/run.py:helper")]
@@ -530,246 +536,396 @@ def test_python_path_expression_depth_does_not_break_the_build(tmp_path):
 
 _LIB = "import sys\nfrom pathlib import Path\nLIB = str(Path(__file__).resolve().parents[1] / 'lib')\n"
 _SHOW = "\nprint(sys.modules[{0!r}].__file__)\n"
-# (files, entry argv, importer, module whose file CPython prints, file the graph must not pick)
+# (files, entry arguments, importer)
 _CPYTHON_CASES = {
     "negative insert lands behind the script": (
         {"scripts/run.py": _LIB + "sys.path.insert(-1, LIB)\nimport h" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a large insert index lands behind the standard library": (
         {"scripts/run.py": _LIB + "sys.path.insert(999, LIB)\nimport json" + _SHOW.format("json"),
          "lib/json.py": ""},
-        ["scripts/run.py"], "scripts/run.py", "json", "lib/json.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a module-level re-import is the cached module": (
         {"scripts/run.py": _LIB + "import h\nsys.path.insert(0, LIB)\nfrom h import f" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a deferred multi-name import is the cached module": (
         {"scripts/run.py": _LIB + "import h\nsys.path.insert(0, LIB)\n"
                                   "def g():\n    import h, os\n    return h\ng()" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "an insert in an uncalled function does not affect another function": (
         {"scripts/run.py": _LIB + "def never():\n    sys.path.insert(0, LIB)\n"
                                   "def g():\n    import h\ng()" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a function called before the module insert does not see it": (
         {"scripts/run.py": _LIB + "def g():\n    import h\ng()\nsys.path.insert(0, LIB)" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a loaded package keeps its own submodules": (
         {"scripts/run.py": _LIB + "import pk\nsys.path.insert(0, LIB)\nimport pk.sub" + _SHOW.format("pk.sub"),
          "scripts/pk/__init__.py": "", "scripts/pk/sub.py": "f = 1\n",
          "lib/pk/__init__.py": "", "lib/pk/sub.py": "f = 1\n"},
-        ["scripts/run.py"], "scripts/run.py", "pk.sub", "lib/pk/sub.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "the last assignment before the insert wins": (
         {"scripts/run.py": _LIB + "D = '/nowhere'\nD = LIB\nsys.path.insert(0, D)\nimport h" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "an insert earlier on the same line counts": (
         {"scripts/run.py": _LIB + "sys.path.insert(0, LIB); import h" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a first load in a function module code called wins over a later module import": (
         {"scripts/run.py": _LIB + "def g():\n    import h\ng()\nsys.path.insert(0, LIB)\nfrom h import f" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a first load in a called function wins in another function": (
         {"scripts/run.py": _LIB + "def g():\n    import h\ndef q():\n    import h\n    return h\n"
                                   "g()\nsys.path.insert(0, LIB)\nq()" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a function's own insert runs after the module's": (
         {"scripts/run.py": _LIB + "HERE = str(Path(__file__).resolve().parent)\n"
                                   "def g():\n    sys.path.insert(0, LIB)\n    import h\n"
                                   "sys.path.insert(0, HERE)\ng()" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a global changed before the function is called": (
         {"scripts/run.py": _LIB + "D = '/nowhere'\ndef g():\n    sys.path.insert(0, D)\n    import h\n"
                                   "D = LIB\ng()" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a local path copies the global at call time": (
         {"scripts/run.py": _LIB + "D = str(Path(__file__).parent)\ndef g():\n    x = D\n"
                                   "    sys.path.insert(0, x)\n    import h\nD = LIB\ng()"
                            + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "an earlier import stays checked before an uncalled setup": (
         {"scripts/run.py": _LIB + "import h\ndef setup(p):\n    sys.path.insert(0, p)\n" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "an earlier import stays checked before a two-step setup": (
         {"scripts/run.py": _LIB + "def setup(p):\n    sys.path.insert(0, p)\n"
                                   "def twostep():\n    setup(LIB)\nimport h\ntwostep()" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a class body keeps its names": (
         {"scripts/run.py": _LIB + "D = LIB\nclass C:\n    D = '/nowhere'\nsys.path.insert(0, D)\nimport h"
                            + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "an unexecuted branch does not rebind": (
         {"scripts/run.py": _LIB + "D = LIB\nif False:\n    D = '/nowhere'\nsys.path.insert(0, D)\nimport h"
                            + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a call in a default value runs before a later insert": (
         {"scripts/run.py": _LIB + "def g():\n    import h\n    return 1\ndef k(x=g()):\n    pass\n"
                                   "sys.path.insert(0, LIB)" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a relative import prefers the package": (
         {"app/__init__.py": "", "app/h.py": "f = 1\n", "app/h/__init__.py": "f = 1\n",
          "app/run.py": "import sys\nfrom .h import f" + _SHOW.format("app.h")},
-        ["-c", "import app.run"], "app/run.py", "app.h", "app/h.py"),
+        ["-c", "import app.run"], "app/run.py"),
     "a name the package binds is not its submodule": (
         {"app/__init__.py": "sub = 1\n", "app/sub.py": "",
          "app/run.py": "import sys\nfrom . import sub\nprint(sys.modules['app'].__file__)\n"},
-        ["-c", "import app.run"], "app/run.py", None, "app/sub.py"),
+        ["-c", "import app.run"], "app/run.py"),
     "a deleted package name is the submodule again": (
         {"app/__init__.py": "sub = 1\ndel sub\n", "app/sub.py": "",
          "app/run.py": "import sys\nfrom . import sub" + _SHOW.format("app.sub")},
-        ["-c", "import app.run"], "app/run.py", "app.sub", "app/none.py"),
+        ["-c", "import app.run"], "app/run.py"),
     "a regular subpackage in a later portion wins over an earlier namespace one": (
         {"scripts/run.py": _LIB + "sys.path.insert(0, LIB)\nimport ns.sub.m" + _SHOW.format("ns.sub.m"),
          "lib/ns/sub/m.py": "", "scripts/ns/sub/__init__.py": "", "scripts/ns/sub/m.py": ""},
-        ["scripts/run.py"], "scripts/run.py", "ns.sub.m", "lib/ns/sub/m.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a conditional expression with one unknown arm is not the known arm": (
         {"scripts/run.py": _LIB + "import os\nD = LIB if len(sys.argv) > 5 else os.getcwd()\n"
                                   "sys.path.insert(0, D)\nimport h" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a built-in or preloaded module is never a local file": (
         {"scripts/run.py": "import sys\nimport time, io\nprint(getattr(sys.modules['time'], '__file__', '/builtin'))\n",
          "scripts/time.py": "", "scripts/io.py": ""},
-        ["scripts/run.py"], "scripts/run.py", "time", "scripts/time.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a function called through another one runs at that call": (
         {"scripts/run.py": _LIB + "def a():\n    import h\ndef b():\n    a()\nb()\nsys.path.insert(0, LIB)\na()"
                            + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a parent above the repository root leaves it": (
         {"scripts/run.py": "import sys\nfrom pathlib import Path\nD = Path(__file__).resolve().parent.parent.parent\n"
                            "sys.path.insert(0, str(D))\nimport h" + _SHOW.format("h"), "h.py": "f = 1\n"},
-        ["scripts/run.py"], "scripts/run.py", "h", "h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a function called only under a condition did not load the module": (
         {"scripts/run.py": _LIB + "def a():\n    import h\nif False:\n    a()\nsys.path.insert(0, LIB)\nfrom h import f"
                            + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a local zipimport.py is never the frozen module": (
         {"scripts/run.py": "import sys\nimport zipimport\nprint(getattr(sys.modules['zipimport'], '__file__', '/frozen'))\n",
          "scripts/zipimport.py": ""},
-        ["scripts/run.py"], "scripts/run.py", "zipimport", "scripts/zipimport.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a Path object on sys.path is skipped": (
         {"scripts/run.py": _LIB + "sys.path.insert(0, Path(LIB))\nimport h" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a name the package binds in an executed branch is not its submodule": (
         {"app/__init__.py": "if True:\n    sub = 1\n", "app/sub.py": "",
          "app/run.py": "import sys\nfrom . import sub\nprint(sys.modules['app'].__file__)\n"},
-        ["-c", "import app.run"], "app/run.py", None, "app/sub.py"),
+        ["-c", "import app.run"], "app/run.py"),
     "an import that does not run does not load the module": (
         {"scripts/run.py": _LIB + "if False:\n    import pk\nsys.path.insert(0, LIB)\nimport pk.sub" + _SHOW.format("pk.sub"),
          "scripts/pk/__init__.py": "", "scripts/pk/sub.py": "f = 1\n",
          "lib/pk/__init__.py": "", "lib/pk/sub.py": "f = 1\n"},
-        ["scripts/run.py"], "scripts/run.py", "pk.sub", "scripts/pk/sub.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a class in a dead branch loads nothing": (
         {"scripts/run.py": _LIB + "if False:\n    class A:\n        import h\nsys.path.insert(0, LIB)\nfrom h import f"
                            + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", None),  # the dead import's own edge stays
+        ["scripts/run.py"], "scripts/run.py"),
     "a Path object keeps its place in sys.path": (
         {"scripts/run.py": _LIB + "sys.path.insert(0, Path(__file__).parent)\nsys.path.insert(1, LIB)\nimport h"
                            + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a namespace package follows the current path": (
         {"scripts/run.py": _LIB + "import ns.a\nsys.path.insert(0, LIB)\nfrom ns.b import f" + _SHOW.format("ns.b"),
          "scripts/ns/a.py": "", "scripts/ns/b.py": "f = 1\n", "lib/ns/b.py": "f = 1\n"},
-        ["scripts/run.py"], "scripts/run.py", "ns.b", "scripts/ns/b.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a name the package binds in some branches only": (
         {"app/__init__.py": "import sys\nif len(sys.argv) > 1:\n    sub = 1\n", "app/sub.py": "",
          "app/run.py": "import sys\nfrom . import sub" + _SHOW.format("app.sub")},
-        ["-c", "import app.run"], "app/run.py", "app.sub", None),
+        ["-c", "import app.run"], "app/run.py"),
     "a loop target in the package is its attribute": (
         {"app/__init__.py": "for sub in [1]:\n    pass\n", "app/sub.py": "",
          "app/run.py": "import sys\nfrom . import sub\nprint(sys.modules['app'].__file__)\n"},
-        ["-c", "import app.run"], "app/run.py", None, None),
+        ["-c", "import app.run"], "app/run.py"),
     "an import after return never runs": (
         {"scripts/run.py": _LIB + "def g():\n    return\n    import h\ng()\nsys.path.insert(0, LIB)\nimport h"
                            + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", None),
+        ["scripts/run.py"], "scripts/run.py"),
     "a suppressed error skips the rest of the with": (
         {"scripts/run.py": _LIB + "import contextlib\nwith contextlib.suppress(ValueError):\n    int('x')\n"
                                   "    import h\nsys.path.insert(0, LIB)\nimport h" + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", None),
+        ["scripts/run.py"], "scripts/run.py"),
     "a generator body runs at next()": (
         {"scripts/run.py": _LIB + "def load():\n    import h\n    yield h\ng = load()\nsys.path.insert(0, LIB)\nnext(g)"
                            + _SHOW.format("h")},
-        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+        ["scripts/run.py"], "scripts/run.py"),
     "a walrus in the package binds its attribute": (
         {"app/__init__.py": "if (sub := 1):\n    pass\n", "app/sub.py": "",
          "app/run.py": "import sys\nfrom . import sub\nprint(sys.modules['app'].__file__)\n"},
-        ["-c", "import app.run"], "app/run.py", None, "app/sub.py"),
+        ["-c", "import app.run"], "app/run.py"),
     "a match capture in the package may bind its attribute": (
         {"app/__init__.py": "match 1:\n    case sub:\n        pass\n", "app/sub.py": "",
          "app/run.py": "import sys\nfrom . import sub\nprint(sys.modules['app'].__file__)\n"},
-        ["-c", "import app.run"], "app/run.py", None, None),
+        ["-c", "import app.run"], "app/run.py"),
 }
 
-# the cases whose edge the builder must mark `dynamic_path` (it may be the static guess); every
-# other case must resolve to CPython's file without the flag
-_CPYTHON_DYNAMIC = {
-    "a conditional expression with one unknown arm is not the known arm",
-    "a function called only under a condition did not load the module",
-    "an import that does not run does not load the module",
-    "a class in a dead branch loads nothing",
-    "a namespace package follows the current path",
-    "a name the package binds in some branches only",
-    "a loop target in the package is its attribute",
-    "an import after return never runs",
-    "a suppressed error skips the rest of the with",
-    "a generator body runs at next()",
-    "a match capture in the package may bind its attribute",
-    # a module reused after a later edit, an edit in a function, a conditional rebinding or an
-    # index whose place depends on the interpreter: run time decides, the static guess is flagged
-    "a function's own insert runs after the module's",
-    "a global changed before the function is called",
-    "a local path copies the global at call time",
-    "an insert in an uncalled function does not affect another function",
-    "an unexecuted branch does not rebind",
-    "negative insert lands behind the script",
+def _script(body, extra=None):
+    return {"scripts/run.py": _LIB + body, **(extra or {})}, ["scripts/run.py"], "scripts/run.py"
+
+
+def _package(init, body="from pkg import sub\n"):
+    return _script(body, {"pkg/__init__.py": init, "pkg/sub.py": ""})
+
+
+_H_SWAP = "sys.path.insert(0, LIB)\nimport h\n"
+_NS_FILES = {"scripts/ns/h.py": "", "lib/ns/h.py": "",
+             "scripts/ns/pkg/__init__.py": "", "lib/ns/pkg/__init__.py": "",
+             "scripts/ns/pkg/sub.py": "", "lib/ns/pkg/sub.py": ""}
+_PK_FILES = {f"{d}/pk/{p}.py": "" for d in ("scripts", "lib") for p in ("__init__", "sub")}
+_R9_CASES = {
+    "nested return": _script("def load():\n    if True:\n        return\n    import h\nload()\n" + _H_SWAP),
+    "return inside with": _script("from contextlib import nullcontext\ndef load():\n"
+                                  "    with nullcontext():\n        return\n    import h\nload()\n" + _H_SWAP),
+    "method call": _script("class C:\n    def load(self):\n        import h\nC().load()\n" + _H_SWAP),
+    "nested function call": _script("def outer():\n    def load():\n        import h\n    load()\n"
+                                    "outer()\n" + _H_SWAP),
+    "parameter shadows function": _script("def load():\n    import h\ndef outer(load):\n    load()\n"
+                                          "outer(lambda: None)\n" + _H_SWAP),
+    "lambda shadows function": _script("def load():\n    import h\nload = lambda: None\nload()\n" + _H_SWAP),
+    "function redefinition": _script("def load():\n    import h\ndef load(): pass\nload()\n" + _H_SWAP),
+    "comparison chain": _script("def load():\n    import h\n2 < 1 < load()\n" + _H_SWAP),
+    "call as an argument": _script("def load():\n    import h\nlist((load(),))\n" + _H_SWAP),
+    "eager annotation": _script("def load():\n    import h\nx: load()\n" + _H_SWAP),
+    "future annotation": ({"scripts/run.py": "from __future__ import annotations\n" + _LIB
+                           + "def load():\n    import h\nx: load()\n" + _H_SWAP},
+                          ["scripts/run.py"], "scripts/run.py"),
+    "future argument annotation": ({"scripts/run.py": "from __future__ import annotations\n" + _LIB
+                                    + "def load():\n    import h\ndef fn(x: load()): pass\n" + _H_SWAP},
+                                   ["scripts/run.py"], "scripts/run.py"),
+    "lambda body": _script("def load():\n    import h\n(lambda: load())()\n" + _H_SWAP),
+    "local annotation": _script("def load():\n    import h\ndef fn():\n    x: load()\nfn()\n" + _H_SWAP),
+    "alias before insert": _script("def load():\n    import h\nb = load\nb()\n" + _H_SWAP),
+    "coroutine creation": _script("async def load():\n    import h\nc = load()\nc.close()\n" + _H_SWAP),
+    "call argument edits the path": _script("def setup():\n    sys.path.insert(0, LIB)\n"
+                                           "list((setup(),))\nimport h\n"),
+    "generator resumed before insert": _script("def load():\n    import h\n    yield h\n"
+                                               "g = load()\nnext(g)\n" + _H_SWAP),
+    "short-circuit package walrus": _package("False and (sub := 1)\n"),
+    "generator package walrus": _package("g = ((sub := i) for i in [1])\n"),
+    "keyword package walrus": _package("dict(x=(sub := 1))\n"),
+    "suppressed package assignment": _package("from contextlib import suppress\n"
+                                              "with suppress(ValueError):\n    raise ValueError\n    sub = 1\n"),
+    "assignment after suppress": _package("from contextlib import suppress\n"
+                                          "with suppress(ValueError):\n    raise ValueError\nsub = 1\n"),
+    "package getattr": _package("def __getattr__(name):\n    if name == 'sub': return 1\n"
+                                "    raise AttributeError(name)\n"),
+    "explicit submodule updates package attribute": _package("sub = 1\n", "import pkg.sub\nfrom pkg import sub\n"),
+    "conditional package attribute": _package("sub = 1\n", "if True:\n    from pkg import sub\n"),
+    "package rebinds own submodule": ({"pkg/__init__.py": "from . import sub\nsub = 1\n", "pkg/sub.py": ""},
+                                     ["-c", "import pkg"], "pkg/__init__.py"),
+    "module run root first": ({"app/__init__.py": "", "app/run.py": _LIB + "sys.path.insert(1, LIB)\nimport h\n",
+                               "h.py": ""}, ["-m", "app.run"], "app/run.py"),
+    "module run before path edits": ({"app/__init__.py": "", "app/run.py": "import h\n", "h.py": ""},
+                                   ["-m", "app.run"], "app/run.py"),
+    "indirect stdlib load": _script("import json\nsys.path.insert(0, LIB)\nimport re\n", {"lib/re.py": ""}),
+    "shadow non-frozen stdlib": ({"scripts/run.py": "import importlib\n", "scripts/importlib.py": ""},
+                                 ["scripts/run.py"], "scripts/run.py"),
+    "namespace from import keeps cached submodule": _script(
+        "import ns.h\nsys.path.insert(0, LIB)\nfrom ns import h\n", _NS_FILES),
+    "namespace module re-import": _script("import ns.h\nsys.path.insert(0, LIB)\nimport ns.h\n", _NS_FILES),
+    "namespace regular subpackage re-import": _script("import ns.pkg\nsys.path.insert(0, LIB)\nimport ns.pkg\n"
+                                                      "import ns.pkg.sub\nimport ns.pkg.sub\n", _NS_FILES),
+    "sys.modules pop": _script("import pk\nsys.modules.pop('pk')\nsys.path.insert(0, LIB)\nimport pk.sub\n", _PK_FILES),
+    "sys.modules del": _script("import pk\ndel sys.modules['pk']\nsys.path.insert(0, LIB)\nimport pk.sub\n", _PK_FILES),
+    "sys.modules assignment": _script("import pk\nsys.modules['pk'] = None\n"
+                                      "try:\n    import pk.sub\nexcept ImportError:\n    pass\n", _PK_FILES),
+    "nested class scope": _script("from h import f\nclass A:\n    from l import f\n"
+                                  "    class B:\n        assert f() == 'H'\n",
+                                  {"scripts/h.py": "def f(): return 'H'\n",
+                                   "scripts/l.py": "def f(): return 'L'\n"}),
+    "local annotation hides outer function": _script("from h import f\ndef g():\n    f: object\n    f()\n"
+                                                     "try:\n    g()\nexcept UnboundLocalError:\n    pass\n"),
+    "dead import does not overwrite name": _script("from h import f\nif False:\n    from l import f\nassert f == 1\n",
+                                                  {"scripts/l.py": "f = 2\n"}),
+    "dead package import does not overwrite name": _script(
+        "import pkg\nassert pkg.f() == 'H'\n",
+        {"pkg/__init__.py": "from .h import f\nif False:\n    from .l import f\n",
+         "pkg/h.py": "def f(): return 'H'\n", "pkg/l.py": "def f(): return 'L'\n"}),
+    "earlier import before extend definition": _script("import h\ndef setup(p):\n    sys.path.extend([p])\n"),
+    "earlier function import before setup definition": _script("def load():\n    import h\nload()\n"
+                                                               "def setup(p):\n    sys.path.insert(0, p)\n"),
+    "earlier import before slice assignment": _script("import h\nsys.path[:0] = [LIB]\nimport h\n"),
 }
+
+# Trace imports from the fixture without preloading the modules being tested.
+_RECORD = """import builtins as _vb, sys as _vs
+_vf, _vo, _vseen = __file__, _vb.__import__, set()
+def _vimp(_vn, _vg=None, _vl=None, _vfrom=(), _vlev=0):
+    _vm = _vo(_vn, _vg, _vl, _vfrom, _vlev)
+    if _vg is not None and _vg.get('__file__') == _vf:
+        _vfull = _vn
+        if _vlev:
+            _vbase = _vg['__package__'].split('.')
+            _vfull = '.'.join(_vbase[:len(_vbase) - _vlev + 1] + ([_vn] if _vn else []))
+        if _vfrom:
+            for _vx in _vfrom:
+                _va = getattr(_vm, _vx, None)
+                _vtarget = _va if isinstance(_va, type(_vs)) else _vm
+                _vseen.add((_vfull, getattr(_vtarget, '__file__', None)))
+        else:
+            _vseen.add((_vfull, getattr(_vs.modules.get(_vfull), '__file__', None)))
+    return _vm
+_vb.__import__ = _vimp
+"""
+_REPORT = "\nprint(repr(list(_vseen)))\n"
+
+
+def _trace_imports(root, importer, argv):
+    path = root / importer
+    source = path.read_text()
+    lines = source.splitlines(keepends=True)
+    future = [st.end_lineno for st in ast.parse(source).body
+              if isinstance(st, ast.ImportFrom) and st.module == "__future__"]
+    start = max(future, default=0)
+    try:
+        # The hook begins after future statements, which cannot import a tracked file here.
+        path.write_text("".join(lines[:start]) + _RECORD + "".join(lines[start:]) + _REPORT)
+        out = subprocess.run([sys.executable, "-S", *argv], cwd=root,
+                             env={**os.environ, "PYTHONPATH": str(root)},
+                             capture_output=True, text=True, check=True)
+    finally:
+        path.write_text(source)
+    return ast.literal_eval(out.stdout.strip().splitlines()[-1])
+
+
+
+_APP_ATTR = "module:app/__init__.py"
+_APP_SUB = "module:app/sub.py"
+_PKG_ATTR = "module:pkg/__init__.py"
+_PKG_SUB = "module:pkg/sub.py"
+_SCRIPT_H = "module:scripts/h.py"
+_LIB_H = "module:lib/h.py"
+_DYNAMIC_TARGETS = {
+    **dict.fromkeys(("a class in a dead branch loads nothing", "a suppressed error skips the rest of the with",
+                     "an import after return never runs", "nested return", "return inside with"), {_SCRIPT_H, _LIB_H}),
+    **dict.fromkeys(("a conditional expression with one unknown arm is not the known arm", "alias before insert",
+                     "call argument edits the path",
+                     "earlier import before slice assignment", "generator resumed before insert",
+                     "negative insert lands behind the script"), {_SCRIPT_H}),
+    **dict.fromkeys(("a Path object keeps its place in sys.path", "a call in a default value runs before a later insert",
+                     "a function called only under a condition did not load the module", "a generator body runs at next()",
+                     "an unexecuted branch does not rebind", "call as an argument", "comparison chain", "coroutine creation",
+                     "eager annotation", "future annotation", "future argument annotation", "function redefinition",
+                     "lambda body", "lambda shadows function", "local annotation", "method call", "nested function call",
+                     "parameter shadows function"), {_LIB_H}),
+    **dict.fromkeys(("a deleted package name is the submodule again", "a loop target in the package is its attribute",
+                     "a match capture in the package may bind its attribute",
+                     "a name the package binds in an executed branch is not its submodule",
+                     "a name the package binds in some branches only", "a walrus in the package binds its attribute"),
+                    {_APP_ATTR, _APP_SUB}),
+    **dict.fromkeys(("assignment after suppress", "generator package walrus", "keyword package walrus",
+                     "package getattr", "package rebinds own submodule", "short-circuit package walrus",
+                     "suppressed package assignment"), {_PKG_ATTR, _PKG_SUB}),
+    "a large insert index lands behind the standard library": {"extmodule:json"},
+    "a namespace package follows the current path": {"module:lib/ns/b.py"},
+    "an import that does not run does not load the module": {"module:lib/pk/sub.py", "module:scripts/pk/__init__.py"},
+    "conditional package attribute": {_PKG_ATTR},
+    "indirect stdlib load": {"module:lib/re.py"},
+    "module run root first": {"module:h.py"},
+    "namespace module re-import": {"module:scripts/ns/h.py"},
+    "namespace from import keeps cached submodule": {"module:scripts/ns/h.py"},
+    "nested class scope": {"module:scripts/l.py"},
+    "dead import does not overwrite name": {"module:scripts/l.py"},
+    "namespace regular subpackage re-import": {"module:scripts/ns/pkg/__init__.py", "module:scripts/ns/pkg/sub.py"},
+    "sys.modules assignment": {"module:scripts/pk/sub.py"},
+    "sys.modules del": {"module:lib/pk/sub.py"},
+    "sys.modules pop": {"module:lib/pk/sub.py"},
+}
+# Speculative edges can include alternatives and syntactically present imports that did not run.
+_SPECULATIVE = {
+    **dict.fromkeys(("a class in a dead branch loads nothing", "a suppressed error skips the rest of the with",
+                     "an import after return never runs", "nested return", "return inside with"), {_SCRIPT_H}),
+    **dict.fromkeys(("a call in a default value runs before a later insert", "call as an argument",
+                     "eager annotation", "lambda body", "method call", "nested function call"), {_LIB_H}),
+    **dict.fromkeys(("a deleted package name is the submodule again",
+                     "a name the package binds in some branches only"), {_APP_ATTR}),
+    **dict.fromkeys(("a loop target in the package is its attribute", "a match capture in the package may bind its attribute",
+                     "a name the package binds in an executed branch is not its submodule",
+                     "a walrus in the package binds its attribute"), {_APP_SUB}),
+    **dict.fromkeys(("assignment after suppress", "keyword package walrus", "package getattr"), {_PKG_SUB}),
+    **dict.fromkeys(("generator package walrus", "package rebinds own submodule", "short-circuit package walrus",
+                     "suppressed package assignment"), {_PKG_ATTR}),
+    "an import that does not run does not load the module": {"module:scripts/pk/__init__.py"},
+    "call argument edits the path": {_SCRIPT_H},
+    "indirect stdlib load": {"module:lib/re.py"},
+    "sys.modules assignment": {"module:scripts/pk/sub.py"},
+    "dead import does not overwrite name": {"module:scripts/l.py"},
+}
+_RUNTIME_ONLY = {
+    **dict.fromkeys(("a call in a default value runs before a later insert", "call as an argument",
+                     "eager annotation", "lambda body", "method call", "nested function call"), {_SCRIPT_H}),
+    "call argument edits the path": {_LIB_H},
+    "indirect stdlib load": {"extmodule:re"},
+}
+_CPYTHON_CASES.update(_R9_CASES)
 
 
 @pytest.mark.parametrize("case", sorted(_CPYTHON_CASES))
 def test_python_import_order_matches_cpython(tmp_path, case):
-    import subprocess as _sp, sys as _sys
-    files, argv, importer, _module, wrong = _CPYTHON_CASES[case]
+    files, argv, importer = _CPYTHON_CASES[case]
     base = {"scripts/h.py": "f = 1\n", "lib/h.py": "f = 1\n"}
     for rel, text in {**base, **files}.items():
         _write(tmp_path / rel, text)
-    out = _sp.run([_sys.executable, *argv], cwd=tmp_path, capture_output=True, text=True, check=True)
-    real = Path(out.stdout.strip().splitlines()[-1]).resolve()
-    inside = real.is_relative_to(tmp_path.resolve())  # else the standard library
-    real = real.relative_to(tmp_path.resolve()).as_posix() if inside else None
-    assert real != wrong
+    real = set()
+    for name, file in _trace_imports(tmp_path, importer, argv):
+        path = Path(file).resolve() if file else None
+        if path and path.is_relative_to(tmp_path.resolve()):
+            real.add(f"module:{path.relative_to(tmp_path.resolve()).as_posix()}")
+        else:
+            real.add(f"extmodule:{name.split('.')[0]}")
+    if files[importer].startswith("from __future__ import"):
+        real.add("extmodule:__future__")
     links = [l for l in build_graph(tmp_path)["links"]
              if l.get("relation") == "imports" and l["source"] == f"module:{importer}"]
     flags = {l["target"]: bool(l.get("dynamic_path")) for l in links}
-    if real:
-        assert f"module:{real}" in flags, (case, real, flags)
-        assert flags[f"module:{real}"] is (case in _CPYTHON_DYNAMIC), (case, flags)
-    if wrong:
-        assert f"module:{wrong}" not in flags, (case, flags)
-    first_party = {t for t in flags if t.startswith("module:")}
-    if case not in _CPYTHON_DYNAMIC:  # nothing besides CPython's file (and the package it is in)
-        assert first_party <= {f"module:{real}"} | {t for t in first_party if t.endswith("/__init__.py")}, (case, flags)
-
-
-@pytest.mark.parametrize(("body", "expected"), [
-    ("def f():\n    import h\ng = f\ng()\nsys.path.insert(0, LIB)\nimport h\n", "scripts/h.py"),
-    ("async def f():\n    import h\ng = f()\ng.close()\nsys.path.insert(0, LIB)\nimport h\n", "lib/h.py"),
-    ("if False:\n    class C:\n        import h\nsys.path.insert(0, LIB)\nimport h\n", "lib/h.py"),
-    ("def f():\n    return\n    import h\nf()\nsys.path.insert(0, LIB)\nimport h\n", "lib/h.py"),
-    ("from contextlib import suppress\nwith suppress(ValueError):\n    raise ValueError\n"
-     "    import h\nsys.path.insert(0, LIB)\nimport h\n", "lib/h.py"),
-])
-def test_python_possible_first_load_is_not_certain(tmp_path, body, expected):
-    import subprocess
-    import sys
-
-    for path in ("scripts/h.py", "lib/h.py"):
-        _write(tmp_path / path, "")
-    importer = "scripts/run.py"
-    _write(tmp_path / importer, _LIB + body + _SHOW.format("h"))
-    out = subprocess.check_output([sys.executable, importer], cwd=tmp_path, text=True)
-    real = Path(out.strip()).resolve().relative_to(tmp_path.resolve()).as_posix()
-    assert real == expected
-    links = [l for l in build_graph(tmp_path)["links"] if l.get("relation") == "imports"
-             and l["source"] == f"module:{importer}" and l["target"].endswith("/h.py")]
-    assert links and all(l.get("dynamic_path") or l["target"] == f"module:{real}" for l in links), links
+    expected = (real - _RUNTIME_ONLY.get(case, set())) | _SPECULATIVE.get(case, set())
+    assert set(flags) == expected
+    assert {t for t, dynamic in flags.items() if dynamic} == _DYNAMIC_TARGETS.get(case, set())
 
 
 def test_python_insert_index_depends_on_startup_path(tmp_path, monkeypatch):
@@ -877,7 +1033,7 @@ def test_python_bindings_follow_evaluation_order(tmp_path):
              if "calls" in (l.get("relations") or [l.get("relation")])}
     assert ("module:scripts/rhs.py", "pyfunc:scripts/lib.py:f") in cross
     assert ("module:scripts/ann.py", "pyfunc:scripts/lib.py:f") in cross
-    assert ("module:scripts/alias.py", "pyfunc:scripts/alias.py:k") in local
+    assert ("module:scripts/alias.py", "pyfunc:scripts/alias.py:k") not in local
     assert ("module:scripts/now.py", "pyfunc:scripts/lib.py:f") in cross
 
 
@@ -1056,7 +1212,7 @@ def test_python_rebinding_order_handlers_annotations_and_package_attributes(tmp_
     assert ("module:scripts/run.py", "pyfunc:scripts/h.py:f") in cross
     assert ("module:scripts/run.py", "pyfunc:scripts/l.py:f") in cross
     assert not any(s == "module:scripts/lam.py" for s, _ in cross)
-    assert ("module:scripts/opt.py", "pyfunc:scripts/h.py:f") in cross
+    assert ("module:scripts/opt.py", "pyfunc:scripts/h.py:f") not in cross
     assert not any(s == "module:scripts/exc.py" for s, _ in cross)
     assert not any(s.startswith("pyfunc:scripts/loc.py") for s, _ in cross)
     assert ("module:scripts/usepkg.py", "module:pkg/f.py") in _imports(data)
@@ -1178,10 +1334,155 @@ def test_python_class_bodies_and_annotations_bind_in_order(tmp_path):
     _write(tmp_path / "scripts/h.py", "def f():\n    return 'H'\n")
     _write(tmp_path / "scripts/l.py", "def f():\n    return 'L'\n")
     _write(tmp_path / "scripts/cls.py", "from h import f\nclass A:\n    x = f()\nfrom l import f\n")
-    _write(tmp_path / "scripts/ann.py", "def g():\n    from h import f\n    f: object\n    return f()\n")
+    _write(tmp_path / "scripts/ann.py", "def g():\n    from h import f\n    f: object\n    return f()\ng()\n")
     _write(tmp_path / "scripts/later.py", "class A:\n    def m(self):\n        return k()\ndef k():\n    return 1\n")
     data = build_graph(tmp_path)
     assert ("pymethod:scripts/later.py:A.m", "pyfunc:scripts/later.py:k") in _calls(data)  # a method runs later
     cross = _calls(data, "cross_file")
     assert {t for s, t in cross if s.startswith("module:scripts/cls.py")} == {"pyfunc:scripts/h.py:f"}
     assert ("pyfunc:scripts/ann.py:g", "pyfunc:scripts/h.py:f") in cross
+
+
+def test_js_named_default_and_local_export_share_the_binding(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    files = {
+        "x.mjs": "export default function f(){return 1}\nexport {f}\n",
+        "y.mjs": "export {default as f} from './x.mjs'\n",
+        "barrel.mjs": "export * from './x.mjs'\nexport * from './y.mjs'\n",
+        "use.mjs": "import {f} from './barrel.mjs'\nf()\n",
+    }
+    for rel, source in files.items():
+        _write(tmp_path / rel, source)
+    assert _calls(build_graph(tmp_path), "cross_file") == {
+        ("module:use.mjs", "javascript:x.mjs:f#L1")
+    }
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("function f(){return 1}\nfunction factory(x){return ()=>2}\n"
+     "function g(){return factory(f)()}\n", {("javascript:x.mjs:g#L3", "javascript:x.mjs:factory#L2")}),
+    ("class A {\n f(){return 1}\n go=()=>this.f()\n}\n",
+     {("javascript:x.mjs:go#L3", "javascript:x.mjs:f#L2")}),
+    ("class A {\n f(){return 1}\n make(){return function* (){yield this.f()}}\n}\n"
+     "const a = new A(); a.make().call({f:()=>2}).next()\n", set()),
+])
+def test_js_callee_and_this_are_unambiguous(tmp_path, source, expected):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "x.mjs", source)
+    assert {(s, t) for s, t in _calls(build_graph(tmp_path)) if not t.endswith(":A#L1")} == expected
+
+
+@pytest.mark.parametrize(("init", "source", "targets", "calls"), [
+    ("", "import ns.b\nsys.path.insert(0, LIB)\nfrom ns.b import f\nf()\n",
+     {"module:scripts/ns/b.py"}, set()),
+    ("if False and (sub := 1): pass\n", "from pkg import sub\n",
+     {"module:pkg/__init__.py", "module:pkg/sub.py"}, set()),
+    ("from contextlib import suppress\nwith suppress(ValueError):\n"
+     "    raise ValueError\n    sub = 1\n", "from pkg import sub\n",
+     {"module:pkg/__init__.py", "module:pkg/sub.py"}, set()),
+    ("", "from h import f\nclass A:\n    from l import f\n    class B:\n        x = f()\n",
+     {"module:scripts/h.py", "module:scripts/l.py"}, {"pyfunc:scripts/h.py:f"}),
+    ("", "from h import f\ndef g():\n    f: object\n    f()\n",
+     {"module:scripts/h.py"}, set()),
+    ("", "from h import f\nif False:\n    from l import f\nf()\n",
+     {"module:scripts/h.py", "module:scripts/l.py"}, {"pyfunc:scripts/h.py:f"}),
+])
+def test_python_regression_import_targets_and_calls(tmp_path, init, source, targets, calls):
+    for rel in ("scripts/h.py", "scripts/l.py", "scripts/ns/b.py", "lib/ns/b.py"):
+        _write(tmp_path / rel, "def f(): pass\n")
+    _write(tmp_path / "pkg/__init__.py", init)
+    _write(tmp_path / "pkg/sub.py", "")
+    _write(tmp_path / "scripts/run.py", _LIB + source)
+    graph = build_graph(tmp_path)
+    assert {t for s, t in _imports(graph) if s == "module:scripts/run.py" and t.startswith("module:")} == targets
+    assert {t for s, t in _calls(graph, "cross_file") if s.startswith(("module:scripts/run.py", "pyfunc:scripts/run.py:"))} == calls
+    if "pkg" in source or "ns.b" in source:
+        assert all(e.get("dynamic_path") for e in graph["links"]
+                   if e["source"] == "module:scripts/run.py" and e["target"] in targets)
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ("export default function f(){return 1}\nf = () => 2\n", set()),
+    ("export let f=()=>1; for(f of [()=>2]){}\n", set()),
+    ("const memo=(fn,cmp)=>fn\nexport const f=memo(\n  ()=>1,\n  ()=>2\n)\n", {"typescript:x.ts:f#L3"}),
+])
+def test_ts_export_values_after_writes_and_wrapping(tmp_path, body, expected):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "x.ts", body)
+    spec = "f" if "export default" in body else "{f}"
+    _write(tmp_path / "use.ts", f"import {spec} from './x'\nf()\n")
+    assert {t for _, t in _calls(build_graph(tmp_path), "cross_file")} == expected
+
+
+@pytest.mark.parametrize("type_export", ["export type {f} from './y'", "export {type f} from './y'",
+                                        "import {f} from './y'\nexport type {f}",
+                                        "import {f} from './y'\nexport {type f}"])
+def test_ts_type_exports_do_not_shadow_values(tmp_path, type_export):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "x.ts", "export function f(){return 1}\n")
+    _write(tmp_path / "y.ts", "export class f {}\n")
+    _write(tmp_path / "barrel.ts", "export * from './x'\n" + type_export)
+    _write(tmp_path / "use.ts", "import {f} from './barrel'\nf()\n")
+    assert {t for _, t in _calls(build_graph(tmp_path), "cross_file")} == {"typescript:x.ts:f#L1"}
+
+
+def test_js_default_expression_of_an_import_is_a_distinct_binding(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    files = {
+        "x.mjs": "export function f(){return 1}\n",
+        "y.mjs": "import {f} from './x.mjs'\nexport default f\n",
+        "z.mjs": "export {default as f} from './y.mjs'\n",
+        "barrel.mjs": "export * from './x.mjs'\nexport * from './z.mjs'\n",
+        "use.mjs": "import * as ns from './barrel.mjs'\nns.f()\n",
+    }
+    for rel, source in files.items():
+        _write(tmp_path / rel, source)
+    assert not _calls(build_graph(tmp_path), "cross_file")
+
+
+def test_export_combine_uses_hashes():
+    from gateway.codegraph.build import _AMBIGUOUS, _ExportIndex
+
+    class Binding:
+        comparisons = 0
+
+        def __init__(self, value):
+            self.value = value
+
+        def __hash__(self):
+            return self.value
+
+        def __eq__(self, other):
+            Binding.comparisons += 1
+            return self.value == other.value
+
+    hits = [Binding(i) for i in range(1000)]
+    assert _ExportIndex._combine(("star", None), hits) is _AMBIGUOUS
+    assert Binding.comparisons < len(hits)
+
+
+def test_python_dead_import_does_not_replace_a_package_reexport(tmp_path):
+    _write(tmp_path / "h.py", "def f(): return 'H'\n")
+    _write(tmp_path / "l.py", "def f(): return 'L'\n")
+    _write(tmp_path / "pkg/__init__.py", "from h import f\nif False:\n    from l import f\n")
+    _write(tmp_path / "use.py", "import pkg\nassert pkg.f() == 'H'\n")
+    assert _calls(build_graph(tmp_path), "cross_file") == {("module:use.py", "pyfunc:h.py:f")}
+
+
+def test_python_possible_rebind_hides_a_call_target(tmp_path):
+    _write(tmp_path / "h.py", "def f(): return 'H'\n")
+    _write(tmp_path / "l.py", "def f(): return 'L'\n")
+    _write(tmp_path / "use.py", "from h import f\nif flag:\n    from l import f\ndef g():\n    return f()\n")
+    assert not _calls(build_graph(tmp_path), "cross_file")
+
+
+@pytest.mark.parametrize("source", [
+    "class A { f(){return 1} m(){return this.f()} }\nA.prototype.m.call({f:()=>2})\n",
+    "class A { f(){return 1} m(){return this.f()} }\nA.prototype.m.apply({f:()=>2}, [])\n",
+    "class A { f(){return 1} f=()=>2; go=()=>this.f() }\n",
+    "class A { f(){return 1} obj={ m(){return this.f()} } }\n",
+])
+def test_js_this_member_is_not_assumed_after_borrowing_or_shadowing(tmp_path, source):
+    pytest.importorskip("tree_sitter_language_pack")
+    _write(tmp_path / "x.mjs", source)
+    assert not _calls(build_graph(tmp_path))

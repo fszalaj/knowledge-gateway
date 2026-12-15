@@ -90,7 +90,8 @@ class _ExportIndex:
 
     def _plan(self, key):
         """(kind, payload): ("done", answer) when the key needs no other key, ("one", dep) when it
-        is another key's answer, ("star", deps) when it combines `export *` providers."""
+        is another key's answer, ("snapshot", (dep, binding)) for a default expression,
+        or ("star", deps) when it combines `export *` providers."""
         rel, name = key
         x = self.x.get(rel)
         if x is None:
@@ -99,14 +100,18 @@ class _ExportIndex:
         # when they lead to the same module's same local, so `export default f` (its own
         # *default* binding) and `export { f }` stay two bindings of one function
         if name in x["exports"]:
-            return ("done", (x["exports"][name], (rel, "*default*" if name == "default" else name)))
+            local = x.get("export_locals", {}).get(name, "*default*" if name == "default" else name)
+            return ("done", (x["exports"][name], (rel, local)))
         if name in x["alias"]:
             local = x["alias"][name]
             if local in x["locals"]:
                 own = "*default*" if name == "default" and x.get("default_expr") else local
                 return ("done", (x["locals"][local], (rel, own)))
             if local in x["imported"]:
-                return ("one", tuple(x["imported"][local]))
+                dep = tuple(x["imported"][local])
+                if name == "default" and x.get("default_expr"):
+                    return ("snapshot", (dep, (rel, "*default*")))
+                return ("one", dep)
             return ("done", _VALUE)  # `const f = 1; export { f }`: a value, not a function
         if name in x["reexp"]:
             return ("one", tuple(x["reexp"][name]))
@@ -142,16 +147,18 @@ class _ExportIndex:
             return payload
         if kind == "one":
             return found[0]
+        if kind == "snapshot":
+            hit = found[0]
+            return (hit[0], payload[1]) if isinstance(hit, tuple) else hit
         if any(h is _AMBIGUOUS for h in found):
             return _AMBIGUOUS
-        hits = []
-        for h in found:
-            if h is not _NOT_FOUND and not any(h is k or h == k for k in hits):
-                hits.append(h)
-        return _AMBIGUOUS if len(hits) > 1 else (hits[0] if hits else _NOT_FOUND)
+        hits = {h for h in found if h is not _NOT_FOUND}
+        return _AMBIGUOUS if len(hits) > 1 else next(iter(hits), _NOT_FOUND)
 
     @staticmethod
     def _deps(plan) -> list:
+        if plan[0] == "snapshot":
+            return [plan[1][0]]
         return [plan[1]] if plan[0] == "one" else (list(plan[1]) if plan[0] == "star" else [])
 
     def _resolve(self, key):

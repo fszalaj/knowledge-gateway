@@ -112,7 +112,7 @@ class ImportResolver:
         self._anchor = pp.basename(self._root)
         self._py = self._build_py_index()
         self._ops: dict[str, dict] = {}
-        self._binds: dict[str, frozenset] = {}
+        self._binds: dict[str, tuple] = {}
         self._disk = None
         self._pydirs = pyimport.all_dirs(r for r in self.rels if r.endswith(".py"))
         self._ts_paths, self._ts_path_base, self._ts_baseurl = self._load_tsconfig()
@@ -176,7 +176,7 @@ class ImportResolver:
         return pyimport.import_is_dynamic(self._ops.get(importer_rel, {}), fn, run_known, maybe_loaded, reused, run_at)
 
     def resolve_py_abs(self, dotted: str | None, importer_rel: str | None = None,
-                       pos: tuple = pyimport.END, fn=None, run_at=None, use=None) -> str | None:
+                       pos: tuple = pyimport.END, fn=None, run_at=None, use=None, cached="") -> str | None:
         """`import a.b.c` -> rel of that module/package, or None if not first-party.
 
         With `importer_rel` the name is searched the way CPython would for that file
@@ -195,7 +195,7 @@ class ImportResolver:
         ops = self._ops.get(importer_rel, {})
         order = pyimport.search_order(ops, pos, fn, here, in_package, run_at)
         later = pyimport.search_order(ops, use[0], use[1], here, in_package, use[2]) if use else None
-        hit = pyimport.find_module(dotted, order, self.rels, self._pydirs, later)
+        hit = pyimport.find_module(dotted, order, self.rels, self._pydirs, later, cached)
         if hit:
             return hit
         head = dotted.split(".")[0]
@@ -231,59 +231,34 @@ class ImportResolver:
 
     def resolve_py_from(self, importer_rel: str, module: str | None, level: int,
                         names: list[str], pos: tuple = pyimport.END, fn=None, run_at=None,
-                        uncertain: list | None = None, use=None) -> list[str]:
-        """`from [.|..]module import n1, n2` -> rels of first-party submodules/package.
-
-        A submodule (``module.ni`` is itself a file) is preferred so the edge is precise;
-        symbols that are not submodules attach one edge to the package/module instead. A name
-        the package's `__init__.py` binds itself is that object, not a submodule; one it binds only
-        in some branches gets both edges and is appended to `uncertain`.
-        """
-        real = [n for n in (names or []) if n and n != "*"]
-        resolved: list[str] = []
-        if level and level > 0:  # relative: walk up from the importer's package dir
+                        uncertain: list | None = None, use=None, cached="", loaded=None, sublookup=None) -> list[str]:
+        """Resolve the package attribute or its submodule, including uncertain alternatives."""
+        real = [n for n in names if n and n != "*"]
+        if level:
             base = pp.dirname(importer_rel)
             for _ in range(level - 1):
-                if not base:  # walked above the graphed root -> cannot resolve
+                if not base:
                     return []
                 base = pp.dirname(base)
-            target = pp.normpath(pp.join(base, module.replace(".", "/"))) if module else base
-            if target == ".":
-                target = ""
+            target = pp.join(base, module.replace(".", "/")) if module else base
             pkg = self._py_file(target)
-            sure, maybe = self._package_binds(pkg) if pkg and pkg.endswith("/__init__.py") else ((), ())
-            attribute = not real
-            for nm in real:
-                sm = None if nm in sure else self._py_file(pp.join(target, nm) if target else nm)
-                if sm:
-                    resolved.append(sm)
-                if not sm or nm in maybe:
-                    attribute = True
-                if sm and nm in maybe and uncertain is not None:
-                    uncertain.append(nm)
-            if pkg and pkg not in resolved and attribute:
-                resolved.append(pkg)
-        elif module:  # absolute (or a sibling of a script importer)
-            pkg = self.resolve_py_abs(module, importer_rel, pos, fn, run_at, use)
-            # submodules only inside the package found (or a namespace package): never a
-            # same-named package elsewhere on the path, and never below a plain module
-            attribute = not real
-            if pkg is None or pkg.endswith("/__init__.py"):
-                sure, maybe = self._package_binds(pkg) if pkg else ((), ())
-                for nm in real:
-                    r = None if nm in sure else self.resolve_py_abs(f"{module}.{nm}", importer_rel, pos, fn, run_at, use)
-                    r = r if r and (pkg is None or r.startswith(pp.dirname(pkg) + "/")) else None
-                    if r:
-                        resolved.append(r)
-                    if not r or nm in maybe:
-                        attribute = True
-                    if r and nm in maybe and uncertain is not None:
-                        uncertain.append(nm)
-            else:
-                attribute = True
-            if pkg and pkg not in resolved and attribute:
-                resolved.append(pkg)
-        return list(dict.fromkeys(resolved))
+
+            def sub_of(name):
+                return self._py_file(pp.join(target, name))
+        elif module:
+            pkg = self.resolve_py_abs(module, importer_rel, pos, fn, run_at, use, cached)
+
+            def sub_of(name):
+                sub = sublookup(name) if sublookup else self.resolve_py_abs(
+                    f"{module}.{name}", importer_rel, pos, fn, run_at, use, cached)
+                return sub if sub and (pkg is None or sub.startswith(pp.dirname(pkg) + "/")) else None
+        else:
+            return []
+        binds = self._package_binds(pkg) if pkg and pkg.endswith("/__init__.py") else ((), ())
+        choices = pyimport._from_targets(real, pkg, sub_of, binds, loaded or (lambda name: False))
+        if uncertain is not None:
+            uncertain.extend(name for name, _, maybe in choices if maybe)
+        return list(dict.fromkeys(target for _, target, _ in choices if target))
 
     # ----------------------------------------------------------------- TS/JS
     def _load_tsconfig(self):
