@@ -80,7 +80,6 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     scope_parent: dict[int, int | None] = {}
     is_class: set[int] = set()
     is_func: set[int] = set()
-    immediate: set[int] = set()  # scopes that run where they stand: comprehensions, `(lambda: ...)()`
     node_scope: dict[int, int] = {}
     _SCOPES = (*_FUNC, ast.Lambda, ast.ClassDef, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
     scope_parent[0] = None
@@ -96,8 +95,6 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             is_class.add(id(n))
         elif isinstance(n, (*_FUNC, ast.Lambda)):
             is_func.add(id(n))
-        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.ClassDef)):
-            immediate.add(id(n))  # a class body runs where the class statement stands
         # Evaluated where the def or comprehension stands: decorators, default values, annotations,
         # class bases and keywords, and a comprehension's first iterable. The rest is inside.
         outer: list = list(getattr(n, "decorator_list", []))
@@ -126,9 +123,6 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                 walk.extend((d, id(n)) for d in (c.target, *c.ifs))
                 continue
             walk.append((c, id(n)))
-    for x in ast.walk(tree):
-        if isinstance(x, ast.Call) and isinstance(x.func, ast.Lambda):
-            immediate.add(id(x.func))
     scope_of = lambda n: node_scope.get(id(n), 0)  # noqa: E731
 
     def caller_of(n) -> str:
@@ -141,180 +135,114 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             sc = scope_parent.get(sc)
         return mod
 
-    python = resolver.python if resolver else pyimport.PythonImports((), None, lambda *_: None)
-    imports = {}
+    python = resolver.python if resolver else pyimport.PythonImports((), None)
+    all_nodes = list(ast.walk(tree))
+    wildcard = any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
+                   for n in all_nodes)
+    unstable = {name for n in all_nodes if isinstance(n, (ast.Global, ast.Nonlocal))
+                for name in n.names}
+    written = pyimport.attribute_writes(tree)
+
+    bindings: dict[tuple[int, str], list] = {}
+    top_level = set(tree.body)
+
+    def bind(scope, name, kind=None, value=None, point=None):
+        bindings.setdefault((scope, name), []).append((kind, value, point))
+
     for node, alias, label, hits, uncertain, attribute in python.imports(tree, rel):
         targets = [f"module:{hit}" for hit in hits if hit]
         if not targets and label and not label.startswith("."):
             targets = [f"extmodule:{label.split('.')[0]}"]
         for target in targets:
             _imp(target, uncertain)
-        hit = next((h for h in hits if h), None)
-        if not hit or uncertain:
-            bound = ("local", None)
-        elif attribute:
-            bound = ("bind", [hit, alias.name])
-        elif isinstance(node, ast.ImportFrom) or alias.asname or "." not in alias.name:
-            bound = ("ns", hit)
-        else:
-            bound = ("local", None)
         name = alias.asname or alias.name.split(".")[0]
-        imports.setdefault(id(node), []).append((name, *bound))
+        scope = scope_of(node)
+        hit = next((h for h in hits if h), None)
+        point = (node.end_lineno, node.end_col_offset)
+        if not hit or uncertain or wildcard or written:
+            bind(scope, name)
+        elif attribute:
+            bind(scope, name, "bind", (hit, alias.name), point)
+        elif isinstance(node, ast.ImportFrom) or alias.asname or "." not in alias.name:
+            bind(scope, name, "ns", hit, point)
+        else:
+            bind(scope, name)
 
     edges.extend({k: v for k, v in e.items() if k != "dynamic_path" or v}
                  for e in import_edges.values())
-    handlers_of: dict[int, frozenset] = {}
-    for h in ast.walk(tree):
-        if isinstance(h, ast.ExceptHandler):
-            for st in h.body:
-                for x in ast.walk(st):
-                    handlers_of[id(x)] = handlers_of.get(id(x), frozenset()) | {id(h)}
-    events: dict[tuple, list] = {}
-    # statements that run unconditionally where they stand: a scope's own body
-    plain_stmts: set[int] = {id(st) for st in tree.body}
-    stmt_of: dict[int, int] = {}  # node -> innermost statement holding it
-    todo = [(tree, 0)]
-    while todo:
-        x, holder = todo.pop()
-        if isinstance(x, (*_FUNC, ast.ClassDef)):
-            plain_stmts.update(id(st) for st in x.body)
-        holder = id(x) if isinstance(x, ast.stmt) else holder
-        stmt_of[id(x)] = holder
-        todo.extend((y, holder) for y in ast.iter_child_nodes(x))
-
-    module_plain, dead = pyimport.statement_paths(tree)
-    plain_stmts.update(module_plain)
-    globals_of = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Global):
-            globals_of.setdefault(scope_of(node), set()).update(node.names)
-
-    def ev(sc: int, name: str, kind: str, value, node) -> None:
-        if name in globals_of.get(sc, ()):
-            sc, kind, value = 0, "local", None
-        if id(node) in dead:
-            if sc == 0:
-                return
-            kind, value = "unbound", None
-        at = (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
-        if isinstance(node, (*_FUNC, ast.ClassDef)):
-            at = (node.end_lineno, node.end_col_offset)  # bound after decorators, defaults and body
-        up = assigned_by.get(id(node))
-        if up is not None and up.value is not None:  # `f = f()`: the right side runs first
-            at = (up.value.end_lineno, up.value.end_col_offset)
-        own = handlers_of.get(id(node), frozenset())
-        if isinstance(node, ast.ExceptHandler):
-            own = own | {id(node)}
-        plain = stmt_of.get(id(node), id(node)) in plain_stmts or isinstance(node, ast.arg)
-        events.setdefault((sc, name), []).append((at, kind, value, own, plain))
-
-    assigned_by: dict[int, ast.AST] = {}  # a name target -> the assignment that binds it
-    for x in ast.walk(tree):
-        if isinstance(x, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            for t in (x.targets if isinstance(x, ast.Assign) else [x.target]):
-                for y in ast.walk(t):
-                    if isinstance(y, ast.Name):
-                        assigned_by[id(y)] = x
-    top_level = set(tree.body)
-    walrus = {id(n.target) for n in ast.walk(tree) if isinstance(n, ast.NamedExpr)}
-    for n in ast.walk(tree):
+    walrus = {id(n.target) for n in all_nodes if isinstance(n, ast.NamedExpr)}
+    for n in all_nodes:
         sc = scope_of(n)
-        if isinstance(n, (ast.Import, ast.ImportFrom)):
-            for name, kind, value in imports.get(id(n), ()):
-                ev(sc, name, kind, value, n)
-        elif isinstance(n, (*_FUNC, ast.ClassDef)):
-            kind = "def" if isinstance(n, _FUNC) else "class"
-            if n not in top_level:
-                kind = "local"
-            ev(sc, n.name, kind, n.name, n)
+        if isinstance(n, (*_FUNC, ast.ClassDef)):
+            kind = ("def" if isinstance(n, _FUNC) else "class") if n in top_level else None
+            bind(sc, n.name, kind, n.name, (n.end_lineno, n.end_col_offset))
         elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
-            up = assigned_by.get(id(n))
             if id(n) in walrus:
                 while sc and sc not in is_func and sc not in is_class:
                     sc = scope_parent[sc]
-            if isinstance(up, ast.AnnAssign) and up.value is None:
-                if sc in is_func:
-                    ev(sc, n.id, "unbound", None, n)
-            else:
-                ev(sc, n.id, "local", None, n)
-        else:
-            for name in pyimport._bindings(n):
-                ev(sc, name, "local", None, n)
+            bind(sc, n.id)
+        elif isinstance(n, ast.arg):
+            bind(sc, n.arg)
+        elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name:
+            bind(sc, n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            bind(sc, n.rest)
+        elif type(n).__name__ in {"TypeVar", "TypeVarTuple", "ParamSpec"}:
+            unstable.add(n.name)
 
-    def binding(sc: int, name: str, at: tuple, inside: frozenset = frozenset()):
-        """Resolve a single module binding or a prior binding in a local scope."""
-        root, first = sc, True
+    def binding(sc, name, at=None):
+        if name in unstable:
+            return None
+        root = sc
         while sc is not None:
-            evs = sorted(events.get((sc, name), ()), key=lambda e: e[0]) if (sc == root or sc not in is_class) else None
-            if sc == 0 and (len(evs) > 1 or (0, "*") in events):
-                return ("local", None)
-            has_local = bool(evs) and sc in is_func
-            evs = [x for x in evs or () if x[1] != "unbound"]
-            if has_local and not evs:
-                return ("local", None)
-            if evs:
-                until = at if first else pyimport.END
-                e = next((x for x in reversed(evs) if x[0] < until), None)
-                if e is not None:
-                    if not e[4] or not e[3] <= inside:
-                        return ("local", None)
-                    return e[1], e[2]
-                if sc not in is_class:
-                    return ("local", None)
-            # a comprehension or class body runs where it stands: its outer names as of the call,
-            # but only along a chain of such scopes from the call itself
-            first = first and sc in immediate
-            sc = scope_parent.get(sc)
+            if sc == root or sc not in is_class:
+                entries = bindings.get((sc, name), ())
+                if entries:
+                    if len(entries) == 1:
+                        kind, value, point = entries[0]
+                        if kind and (at is None or point <= at):
+                            return kind, value
+                    return None
+            if sc in is_func:
+                at = None
+            sc = scope_parent[sc]
         return None
 
-    # Calls, attributed to the enclosing top-level function or method (the module otherwise): a
-    # call to a top-level function of this file is a within-file edge now; a call through an
-    # import binding is left pending (with its target file) for the cross-file join.
     pending: list[list] = []
     seen_calls: set[tuple] = set()
-    # `except E as f` binds f for the handler body only: there it is the exception, whatever
-    # else f means in the same scope.
-    handler_names: dict[int, set] = {}
-    for h in ast.walk(tree):
-        if isinstance(h, ast.ExceptHandler) and h.name:
-            for st in h.body:  # also lambdas and comprehensions run inside the handler
-                for x in ast.walk(st):
-                    handler_names.setdefault(id(x), set()).add(h.name)
-    annotations = [note for x in ast.walk(tree)
+    annotations = [note for x in all_nodes
                    if (note := x.returns if isinstance(x, _FUNC)
                        else x.annotation if isinstance(x, (ast.arg, ast.AnnAssign)) else None) is not None]
     unevaluated = {id(n) for note in annotations for n in ast.walk(note)}
-    for c in ast.walk(tree):
-        if not isinstance(c, ast.Call) or id(c) in unevaluated or id(c) in dead:
+    for c in all_nodes:
+        if not isinstance(c, ast.Call) or id(c) in unevaluated:
             continue
         caller, sc = caller_of(c), scope_of(c)
         f = c.func
-        head = f.id if isinstance(f, ast.Name) else (
+        name = f.id if isinstance(f, ast.Name) else (
             f.value.id if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) else None)
-        if head in handler_names.get(id(c), ()):
+        b = binding(sc, name, (c.lineno, c.col_offset))
+        if not b:
             continue
-        if isinstance(f, ast.Name):
-            b = binding(sc, f.id, (c.lineno, c.col_offset), handlers_of.get(id(c), frozenset()))
-            if b and b[0] == "bind":
-                pending.append([caller, b[1][0], b[1][1], f.id])
-            elif b and b[0] == "def" and b[1] in top_funcs:
-                tgt = f"pyfunc:{rel}:{b[1]}"
-                if tgt != caller and (caller, tgt) not in seen_calls:
-                    seen_calls.add((caller, tgt))
-                    edges.append({"source": caller, "target": tgt, "relation": "calls",
-                                  "confidence": "INFERRED", "confidence_score": 0.85})
-        elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name):
-            b = binding(sc, f.value.id, (c.lineno, c.col_offset), handlers_of.get(id(c), frozenset()))
-            if b and b[0] == "ns":
-                pending.append([caller, b[1], f.attr, f.attr])
+        kind, value = b
+        if isinstance(f, ast.Name) and kind == "bind":
+            pending.append([caller, *value, name])
+        elif isinstance(f, ast.Name) and kind == "def" and value in top_funcs:
+            tgt = f"pyfunc:{rel}:{value}"
+            if tgt != caller and (caller, tgt) not in seen_calls:
+                seen_calls.add((caller, tgt))
+                edges.append({"source": caller, "target": tgt, "relation": "calls",
+                              "confidence": "INFERRED", "confidence_score": 0.85})
+        elif isinstance(f, ast.Attribute) and kind == "ns":
+            pending.append([caller, value, f.attr, f.attr])
     top = {nd["label"]: nd["id"] for nd in nodes
            if nd["type"] in ("function", "class") and nd["id"].split(":", 1)[0] in ("pyfunc", "pyclass")}
     # Python has no export list: every top-level name and every module-level import is importable.
     exported = {}
     imported = {}
-    for sc, name in events:
-        if sc == 0:
-            b = binding(0, name, pyimport.END)
+    for sc, name in bindings:
+        if sc == 0 and not wildcard and not tree.import_tainted:
+            b = binding(0, name)
             if b and b[0] == "bind":
                 imported[name] = b[1]
             elif b and b[0] in ("def", "class") and name in top:

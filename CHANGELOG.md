@@ -8,47 +8,20 @@ Persistent installations update through their configured updater or an explicit 
 ## Unreleased
 
 ### Added
-- Cross-file `calls` edges (INFERRED, `scope: cross_file`): calls through JS/TS named, default and
-  namespace imports, JSX elements and Python `from x import f` / `import x as m` bindings now reach
-  the definition in the imported file, following `export { a } from` and `export * from` barrels.
-  A name resolves only through what the target file really exports (its export list, `export default`,
-  `export { f as default }`, named and `*` re-exports; a name two `export *` sources provide differently
-  is ambiguous, also through enclosing barrels, and gets no edge; a missing `default` is never guessed
-  from the local name). Barrel chains resolve iteratively, so depth has no recursion limit. Bindings
-  follow scope: Python resolves names through nested function, lambda and comprehension scopes (class
-  bodies excluded), and an external import hides an outer first-party one; TS/JS sees parameters,
-  arrow parameters, destructuring patterns, loop and catch bindings and block declarations, inherited
-  by nested functions; `ns.f()` never means a local `f`, and lowercase JSX host elements are not calls.
-  A call to a nested or module-level function is kept beside the `defines` edge of the same pair. Before, every graph held within-file calls only. `graph.calls_cross_file`
-  reports the edges actually written; communities are still computed without them.
-- TS/JS re-exports (`export ... from`) are import edges.
+- Cross-file calls through certain Python imports and JS/TS named, default and namespace imports.
+  The graph records their count in `graph.calls_cross_file`.
+- TS/JS re-exports add import edges.
 
 ### Changed
-- Python calls made inside methods and at module level are attributed to that method or module.
+- Python imports need one candidate across repository roots and inert package initializers.
+  Dynamic import names, namespaces and competing layouts leave imports uncertain.
+- Python imported calls need a single stable module binding. Syntactic call sites after
+  unconditional control flow still produce edges.
+- JS/TS call links require simple top-level bindings. Star barrels require known ESM providers
+  and a unique export. Escaped identifiers, nested stars and ambiguous method receivers leave
+  calls unresolved.
 
 ### Fixed
-- Python import certainty follows source references to the search path and module cache.
-  A unique first-party candidate can resolve after a path reference. Lazy and deferred
-  imports, package mutations and competing module layouts are marked as uncertain.
-- Python: an `except E as f` name shadows other bindings of `f` inside its handler, and calls in
-  annotations of a module with `from __future__ import annotations` are not edges.
-- TS/JS: a function given as a parameter default (`f = () => 1`, also inside destructuring) is the
-  local `f`; `var` in `for-in`/`for-of` binds in the function; a named function expression's name is
-  visible only inside it; `export var` exports; an exported value that is not a function shadows
-  `export *`; a function under an object property is not a local that `export { f }` can name. In a
-  file the parser only recovers from, a call to a name unbound on its scope chain keeps the by-name
-  match within the file.
-- Barrel resolution follows the ES `ResolveExport` cycle rule: a name met again on the current path
-  resolves to nothing for that path only, so mixed `export *` / `export { f } from` cycles give the
-  same answer in every query order. Answers are computed once per key over strongly connected
-  components (linear outside cycles); an exported value that is not a function (`export const f = 1`,
-  `export * as f`) is ambiguous against a function of the same name through `export *`;
-  `export default function f` does not export `f`; `export const g = function f() {}` exports `g`.
-- TS/JS calls omit bindings with repeated declarations, writes, escaped method references
-  or subclass overrides. Star exports account for CommonJS and escaped identifier names.
-  A function wrapper's result is independent of its arguments.
-- Python calls omit uncertain imports and names rebound in module scope. Calls after a
-  return or inside an unreachable branch are omitted.
 - `list_graphs` skips JSON in `.graph/` that is not a node-link graph (for example a manifest)
   instead of failing the whole listing.
 - Cap `tree-sitter-language-pack` below 2.0 in the `graph`, `graph-all`, `all` and `dev` extras: the 2.0.0 release

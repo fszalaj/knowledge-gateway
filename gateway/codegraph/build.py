@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import (extract_ansible, extract_appsmith, extract_aspnet, extract_beanstalk,
                extract_bicep, extract_docker, extract_fabric, extract_ghactions, extract_http,
-               extract_jenkins, extract_k8s, extract_manifests, extract_python, resolve,
+               extract_jenkins, extract_k8s, extract_manifests, extract_python, pyimport, resolve,
                treesitter)
 
 SCHEMA_VERSION = 1
@@ -52,205 +52,68 @@ POST_MERGE_LINKS = (
 )
 
 
-_NOT_FOUND = None
-_AMBIGUOUS = object()
-_VALUE = object()  # exported, but not a function definition (a constant, a namespace object)
-_MAX_SCC_STEPS = 200_000  # path-dependent evaluation inside one strongly connected component
-_MAX_CYCLE_STEPS = 2_000_000  # all such evaluations of one component together
-
-
 class _ExportIndex:
-    """Which definition a name exported by a file means, across export lists and barrels.
-
-    Follows a file's own exports, its local export list (`export { a as b }`, `export default a`),
-    named re-exports and `export *`. A name that two `export *` sources provide differently
-    (two functions, or a function and a value) is ambiguous, as in ES modules, also through
-    nested and cyclic barrels. `default` is never reached through `export *`.
-
-    Each (file, name) key depends on a fixed list of other keys (`_succ`), so the dependency
-    graph is known before any answer. As in the ES ResolveExport algorithm a key met again on
-    the current path resolves to nothing for that path only. Outside cycles that never happens,
-    so answers are computed once per key over the strongly connected components in reverse
-    topological order; inside a cycle the answer for a key entered from outside the component is
-    path-independent and is computed by a bounded search of that component alone. Everything is
-    iterative and independent of query order.
-    """
-
+    """Follow explicit names and single-level star exports."""
     def __init__(self, xrefs: dict):
-        self.x = xrefs
-        self.memo: dict[tuple, object] = {}
+        self.xrefs = xrefs
+        self.memo = {}
+        # A star provider must have a known ESM export list, including its named dependencies.
+        waiting, users = {}, {}
+        ready = deque()
+        for rel, x in xrefs.items():
+            if x.get("esm") and not x["star"]:
+                deps = x["export_deps"]
+                waiting[rel] = len(deps)
+                if not deps:
+                    ready.append(rel)
+                for dep in deps:
+                    users.setdefault(dep, []).append(rel)
+        self.star_sources = set()
+        while ready:
+            rel = ready.popleft()
+            self.star_sources.add(rel)
+            for user in users.get(rel, ()):
+                waiting[user] -= 1
+                if waiting[user] == 0:
+                    ready.append(user)
 
     def lookup(self, rel: str, name: str):
-        hit = self._resolve((rel, name))
-        return hit[0] if isinstance(hit, tuple) else None
-
-    def _explicit(self, x: dict, name: str) -> bool:
-        return (name in x["exports"] or name in x["alias"] or name in x["reexp"]
-                or name in x.get("declared", ()))
-
-    def _plan(self, key):
-        """(kind, payload): ("done", answer) when the key needs no other key, ("one", dep) when it
-        is another key's answer, ("snapshot", (dep, binding)) for a default expression,
-        or ("star", deps) when it combines `export *` providers."""
-        rel, name = key
-        x = self.x.get(rel)
-        if x is None:
-            return ("done", _NOT_FOUND)
-        # an answer is (def id, binding): two exports name the same binding (ES ResolveExport) only
-        # when they lead to the same module's same local, so `export default f` (its own
-        # *default* binding) and `export { f }` stay two bindings of one function
-        if name in x["exports"]:
-            local = x.get("export_locals", {}).get(name, "*default*" if name == "default" else name)
-            return ("done", (x["exports"][name], (rel, local)))
-        if name in x["alias"]:
-            local = x["alias"][name]
-            if local in x["locals"]:
-                own = "*default*" if name == "default" and x.get("default_expr") else local
-                return ("done", (x["locals"][local], (rel, own)))
-            if local in x["imported"]:
-                dep = tuple(x["imported"][local])
-                if name == "default" and x.get("default_expr"):
-                    return ("snapshot", (dep, (rel, "*default*")))
-                return ("one", dep)
-            return ("done", _VALUE)  # `const f = 1; export { f }`: a value, not a function
-        if name in x["reexp"]:
-            return ("one", tuple(x["reexp"][name]))
-        if name in x.get("declared", ()):  # exported here, but not a function
-            return ("done", _VALUE)
-        if name == "default":
-            return ("done", _NOT_FOUND)
-        if x.get("star_ext"):
-            return ("done", _AMBIGUOUS)
-        if not x["star"]:
-            return ("done", _NOT_FOUND)
-        # Visit each star provider once.
-        providers, seen, queue = [], {rel}, deque(x["star"])
-        while queue:
-            t = queue.popleft()
-            if t in seen:
-                continue
-            seen.add(t)
-            xt = self.x.get(t)
-            if xt is None:
-                continue
-            if self._explicit(xt, name):
-                providers.append((t, name))
-            elif xt.get("star_ext"):
-                return ("done", _AMBIGUOUS)
+        path = set()
+        key = (rel, name)
+        hit = None
+        while key not in path:
+            if key in self.memo:
+                hit = self.memo[key]
+                break
+            path.add(key)
+            rel, name = key
+            x = self.xrefs.get(rel)
+            if x is None or x.get("esm") is False:
+                break
+            if name in x["exports"]:
+                hit = x["exports"][name]
+                break
+            if name in x["alias"]:
+                local = x["alias"][name]
+                if local in x["locals"]:
+                    hit = x["locals"][local]
+                    break
+                if local not in x["imported"]:
+                    break
+                key = tuple(x["imported"][local])
+            elif name in x["reexp"]:
+                key = tuple(x["reexp"][name])
+            elif (name != "default" and name not in x.get("declared", ())
+                  and all(src in self.star_sources for src in x["star"])):
+                providers = {src for src in x["star"] if name in self.xrefs[src]["declared"]}
+                if len(providers) != 1:
+                    break
+                key = (providers.pop(), name)
             else:
-                queue.extend(xt["star"])
-        return ("star", providers)
-
-    @staticmethod
-    def _combine(plan, found: list):
-        kind, payload = plan
-        if kind == "done":
-            return payload
-        if kind == "one":
-            return found[0]
-        if kind == "snapshot":
-            hit = found[0]
-            return (hit[0], payload[1]) if isinstance(hit, tuple) else hit
-        if any(h is _AMBIGUOUS for h in found):
-            return _AMBIGUOUS
-        hits = {h for h in found if h is not _NOT_FOUND}
-        return _AMBIGUOUS if len(hits) > 1 else next(iter(hits), _NOT_FOUND)
-
-    @staticmethod
-    def _deps(plan) -> list:
-        if plan[0] == "snapshot":
-            return [plan[1][0]]
-        return [plan[1]] if plan[0] == "one" else (list(plan[1]) if plan[0] == "star" else [])
-
-    def _resolve(self, key):
-        if key in self.memo:
-            return self.memo[key]
-        # Tarjan's algorithm, iterative, over the keys reachable from `key` that have no answer yet
-        plans: dict = {}
-        index: dict = {}
-        low: dict = {}
-        on_stack: set = set()
-        stack: list = []
-        sccs: list = []
-        counter = 0
-        work = [(key, 0)]
-        open_deps: dict = {}
-        while work:
-            k, i = work.pop()
-            if i == 0:
-                plans[k] = self._plan(k)
-                index[k] = low[k] = counter
-                counter += 1
-                stack.append(k)
-                on_stack.add(k)
-                open_deps[k] = [d for d in self._deps(plans[k]) if d not in self.memo]
-            deps = open_deps[k]
-            if i < len(deps):
-                work.append((k, i + 1))
-                d = deps[i]
-                if d not in index:
-                    work.append((d, 0))
-                elif d in on_stack:
-                    low[k] = min(low[k], index[d])
-                continue
-            for d in deps:
-                if d in on_stack and d in low:
-                    low[k] = min(low[k], low[d])
-            if low[k] == index[k]:
-                comp = []
-                while True:
-                    m = stack.pop()
-                    on_stack.discard(m)
-                    comp.append(m)
-                    if m == k:
-                        break
-                sccs.append(comp)  # emitted dependencies first
-        for comp in sccs:
-            members = set(comp)
-            cyclic = len(comp) > 1 or any(d == comp[0] for d in self._deps(plans[comp[0]]))
-            if not cyclic:
-                k = comp[0]
-                self.memo[k] = self._combine(plans[k], [self.memo[d] for d in self._deps(plans[k])])
-                continue
-            # one budget per component, spent in a fixed key order: the answers never depend on
-            # which files or queries came first
-            shared = [_MAX_CYCLE_STEPS]
-            for k in sorted(comp, key=repr):
-                self.memo[k] = self._within(k, members, plans, shared)
-        return self.memo[key]
-
-    def _within(self, start, members: set, plans: dict, shared: list):
-        """The answer for `start` entered from outside its cycle: a depth-first search of the
-        component in which a key met again on the path is nothing for that path only. Keys
-        outside the component already have answers. Bounded per key and per component: a
-        pathological component gives an unknown answer (no edge) rather than an exponential search."""
-        budget = _MAX_SCC_STEPS
-        path = {start}
-        frames = [[start, self._deps(plans[start]), []]]
-        while frames:
-            budget -= 1
-            shared[0] -= 1
-            if budget < 0 or shared[0] < 0:
-                return _AMBIGUOUS
-            k, deps, found = frames[-1]
-            if len(found) < len(deps):
-                d = deps[len(found)]
-                if d not in members:
-                    found.append(self.memo[d])
-                elif d in path:
-                    found.append(_NOT_FOUND)
-                else:
-                    path.add(d)
-                    frames.append([d, self._deps(plans[d]), []])
-                continue
-            value = self._combine(plans[k], found)
-            frames.pop()
-            path.discard(k)
-            if frames:
-                frames[-1][2].append(value)
-            else:
-                return value
-        return _NOT_FOUND
+                break
+        for item in path:
+            self.memo[item] = hit
+        return hit
 
 
 def link_cross_file_calls(xrefs: dict) -> list[dict]:
@@ -348,15 +211,18 @@ def build_graph(root, languages: list[str] | None = None,
     # imports at their real module:<rel> nodes (not phantom extmodule:<name> nodes).
     py_files: list[tuple] = []
     ts_files: list[tuple] = []
+    tree_rels = []
     for p in _iter_files(root, excl, keep):
         rel = p.relative_to(root).as_posix()
+        tree_rels.append(rel)
         if p.suffix == ".py":
             py_files.append((p, rel))
         elif p.suffix.lower() in treesitter.LANG_EXTS:
             if languages and treesitter.EXT_LANG.get(p.suffix.lower()) not in languages:
                 continue
             ts_files.append((p, rel))
-    resolver = resolve.ImportResolver(root, [r for _, r in py_files] + [r for _, r in ts_files])
+    resolver = resolve.ImportResolver(root, [r for _, r in py_files] + [r for _, r in ts_files],
+                                      python_dirs=pyimport.all_dirs(tree_rels))
 
     # Phase 2: extract (repo-level passes + Python ast + tree-sitter), resolving imports.
     # The repo-level passes come first: the relationships they emit live between files, not
@@ -397,6 +263,12 @@ def build_graph(root, languages: list[str] | None = None,
 
     # Cross-file calls: joins every file's import bindings to the defs other files expose.
     xrefs = {f["xref"]["rel"]: f["xref"] for f in fragments if f.get("xref")}
+    if not any(x.get("extends") for x in xrefs.values()):
+        for x in xrefs.values():
+            for caller, target in x.get("public_static", ()):
+                if caller != target:
+                    _merge_edge(G, {"source": caller, "target": target, "relation": "calls",
+                                    "confidence": "INFERRED", "confidence_score": 0.8})
     n_cross = 0
     for e in link_cross_file_calls(xrefs):
         rel = e.pop("_from")

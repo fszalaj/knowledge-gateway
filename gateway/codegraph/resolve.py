@@ -92,11 +92,6 @@ def _strip_jsonc(text: str) -> str:
     return "".join(out)
 
 
-def _dotted(parts) -> str:
-    """['pkg', 'mod.py'] -> 'pkg.mod'; a package's __init__.py is the package itself."""
-    return ".".join(parts[:-1] if parts[-1] == "__init__.py" else parts[:-1] + [parts[-1][:-3]])
-
-
 class ImportResolver:
     """Maps import specifiers to first-party ``module:<rel>`` nodes; built once per graph.
 
@@ -104,63 +99,26 @@ class ImportResolver:
     file that the build will actually parse (so a resolved target always has a real node).
     """
 
-    def __init__(self, root, rels):
+    def __init__(self, root, rels, *, python_dirs=None):
         self._root = pp.normpath(str(root).replace("\\", "/"))
         self.rels = set(rels)
-        self._anchor = pp.basename(self._root)
-        self._py = self._build_py_index()
-        dirs = pyimport.all_dirs(self.rels)
-        self.python = pyimport.PythonImports(self.rels, self._read_py,
-            lambda dotted, order: pyimport.find_module(dotted, order, self.rels, dirs), self._anchor)
+        self.python = pyimport.PythonImports(self.rels, self._read_py, pp.basename(self._root), python_dirs)
         self._ts_paths, self._ts_path_base, self._ts_baseurl = self._load_tsconfig()
 
     # ---------------------------------------------------------------- Python
-    def _build_py_index(self) -> dict:
-        """dotted module path -> rel, under both the root and root.name (parent-on-path)."""
-        exact: dict[str, str] = {}
-        inferred: dict[str, str] = {}
-        for rel in sorted(self.rels):  # sorted -> deterministic when foo.py and foo/__init__.py coexist
-            if not rel.endswith(".py"):
-                continue
-            parts = rel.split("/")
-            dotted = _dotted(parts)
-            if not dotted:
-                continue
-            # CPython prefers a regular package over a same-named module in one directory
-            pkg = parts[-1] == "__init__.py"
-            (exact.__setitem__ if pkg else exact.setdefault)(dotted, rel)
-            (inferred.__setitem__ if pkg else inferred.setdefault)(f"{self._anchor}.{dotted}", rel)
-            # The one inferred layout worth guessing: with the setuptools src-layout only
-            # `src/` is on sys.path, so `src/pkg/mod.py` is imported as `pkg.mod`. No other
-            # prefix is inferred - stripping up to any directory that happens to hold an
-            # __init__.py invents `sub.mod` for a plain `pkg/sub/mod.py`, and lets an
-            # `examples/pkg` shadow the real `pkg`. No __init__.py is required here, so a
-            # namespace package under src/ keeps its full dotted path.
-            if parts[0] == "src" and len(parts) > 1:
-                tail = _dotted(parts[1:])
-                if tail:
-                    inferred.setdefault(tail, rel)
-        return {**inferred, **exact}  # an exact path always wins over an inferred one
-
     def _read_py(self, rel):
         with open(pp.join(self._root, rel), encoding="utf-8-sig", errors="replace") as fh:
             return fh.read()
 
     def resolve_py_abs(self, dotted: str | None, importer_rel: str | None = None) -> str | None:
-        if not dotted:
-            return None
-        if not importer_rel:
-            return self._py.get(dotted)
-        here = pp.dirname(importer_rel)
-        in_package = f"{here}/__init__.py" in self.rels
-        return self.python.absolute(dotted, here, in_package)[0]
+        hit, uncertain = self.python.absolute(dotted or "")
+        return hit if not uncertain else None
 
     def resolve_py_from(self, importer_rel: str, module: str | None, level: int,
                         names: list[str]) -> list[str]:
-        here = pp.dirname(importer_rel)
-        in_package = f"{here}/__init__.py" in self.rels
-        choices = self.python.from_names(importer_rel, module, level, names or ["*"], module_run=in_package)
-        return list(dict.fromkeys(hit for _, hits, _, _ in choices for hit in hits if hit))
+        choices = self.python.from_names(importer_rel, module, level, names or ["*"])
+        return list(dict.fromkeys(hit for _, hits, uncertain, _ in choices if not uncertain
+                                  for hit in hits if hit))
 
     # ----------------------------------------------------------------- TS/JS
     def _load_tsconfig(self):

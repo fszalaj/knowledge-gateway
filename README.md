@@ -188,38 +188,27 @@ into structure:
 | Apps and APIs (Appsmith, HTTP files, ASP.NET Core) | pages, queries and requests, endpoints, and which client calls which endpoint |
 | Dependency manifests | packages and project references |
 
-Calls are inferred. A call to a definition in the same file is linked directly; a call made
-through an import (`f()` after `import { f } from './x'`, `ns.f()`, a JSX element `<F />`,
-Python `from x import f` or `import x as m; m.f()`) is linked to the definition the imported
-file defines or re-exports (barrels with `export { a } from` and `export * from` are followed).
-Those edges carry `scope: cross_file`; calls through objects, dependency injection, dynamic
-imports or string-keyed registries are not linked.
+A `calls` edge represents a syntactic call site. A call after `return` or `raise`
+can still have an edge. An edge provides no proof of execution. Calls that reach
+a definition in another file carry `scope: cross_file`.
 
-Python import lookup uses the script directory or package root, with the repository root and
-src layout as fallbacks. Regular packages take priority over namespace portions and same-named
-modules. A package attribute can come from its initializer, a relative re-export, or an earlier
-submodule load on the straight path.
+A Python import needs a unique first-party module across repository directories.
+Each package initializer on its path may contain only a docstring, comments and
+`from __future__` imports. Namespace packages, competing targets and deferred
+imports are uncertain. A reserved name such as `sys`, `importlib`, `globals` or
+`lazy` makes every import in that file uncertain. Comments and string literals
+do not count. Uncertain import edges carry `dynamic_path: true`.
+An imported call also needs a single module binding. Attribute writes and star
+imports suppress imported calls in the file.
 
-After a reference to sys.path or another path input, only a single first-party candidate for
-a non-standard-library name gives a certain target. References to sys.modules, importlib or
-the import builtin remove that exception. Deferred and lazy imports, competing namespace
-layouts, and package attribute or path mutations can also make an import uncertain. The graph
-marks uncertain imports with dynamic_path. Calls require an unambiguous binding and a certain
-import, and unreachable code produces no call edges.
-
-TS/JS calls require a single stable binding. A second declaration or write, a method
-reference that can change receivers, an override, or an overlapping or unknown star export
-can leave a call unresolved. A call result has its own value, including a wrapper around a
-function. Export identities stay distinct when a default expression and a named export happen
-to refer to the same function.
-
-Not linked: calls through objects and instances (`obj.method()`, `this.x.f()` across files),
-dependency injection, callbacks passed as arguments, function wrappers,
-string-keyed registries and dynamic `import()`, Python names re-exported by `from .x import *`,
-and Python rebinding through `global` or a `def` replaced by a later import in an exporting
-module. Barrel lookups are computed once per (file, name)
-over the strongly connected components of the re-export graph; only a cycle is searched
-path by path, within that cycle alone (bounded per name and per build).
+JS/TS calls use top-level functions, classes and plain `const` declarations.
+Names may appear in direct calls, import and export lists, and type positions.
+Named imports, default imports and direct calls through an imported namespace
+can reach a definition through named re-exports. A star barrel requires known
+repository ESM sources with no nested stars and exactly one provider of the name.
+Identifier escapes suppress call links for the file. Static method calls require
+a class whose members have plain, unique names and whose receiver stays fixed.
+Calls on `this`, `super` and object instances are omitted.
 
 The dedicated passes store names and references, not values: variable, secret, header and
 body values are left out. Import specifiers are kept as written, so a URL import keeps its query
