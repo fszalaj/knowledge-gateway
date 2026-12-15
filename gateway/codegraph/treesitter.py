@@ -5,10 +5,12 @@ One dependency covers ~30+ languages. For each parsed file we emit:
     interface / trait / enum / type / namespace / object / HCL block),
   - `defines` containment edges (module -> def, class -> method, ...),
   - `imports` edges (module -> `extmodule:<name>`), capturing framework/library use,
-  - within-file `calls` edges (INFERRED) when a call resolves to a def in the same file.
+  - within-file `calls` edges (INFERRED) when a call resolves to a def in the same file,
+  - for JS/TS an `xref` table (top-level defs, import bindings, re-exports, unresolved call
+    sites) that `build.link_cross_file_calls` joins into cross-file calls.
 
 Definitions are matched by tree-sitter node kind (a data table - add a language by adding
-its node kinds), so coverage grows without rewrites. AST-only: no LLM, no network.
+its node kinds), so coverage grows without rewrites. Extraction uses the syntax tree.
 
 If the package is not installed, AVAILABLE is False and the build skips these languages
 (the Python `ast` and Ansible `yaml` passes need no tree-sitter).
@@ -85,7 +87,8 @@ _IMPORTS = {
     "extern_crate_declaration",
 }
 # anonymous function kinds: their first identifier child is a parameter, not a name
-_ANON = {"arrow_function", "function_expression", "anonymous_function", "lambda", "func_literal"}
+_ANON = {"arrow_function", "function_expression", "function", "generator_function",
+         "anonymous_function", "lambda", "func_literal"}
 _CALLS = {
     "call_expression", "invocation_expression", "method_invocation", "call",
     "function_call_expression", "member_call_expression", "macro_invocation",
@@ -116,6 +119,12 @@ def _v(x):
 def _root(tree):
     r = tree.root_node
     return r() if callable(r) else r
+
+
+def _has_error(n) -> bool:
+    """Whether the parser recovered from a syntax error anywhere below `n`."""
+    v = getattr(n, "has_error", False)
+    return bool(_v(v() if callable(v) else v))
 
 
 def _kind(n) -> str:
@@ -167,6 +176,10 @@ def _clean(s: str) -> str:
     return s.strip().strip('"').strip("'").strip("`").strip("<>").strip()[:120]
 
 
+def _name(n, src):
+    return _clean(_text(n, src))
+
+
 _PARSERS: dict = {}
 
 
@@ -179,19 +192,23 @@ def _parser(lang):
 def _def_name(n, src):
     fn = _field(n, "name")
     if fn:
-        return _clean(_text(fn, src))
+        return _name(fn, src)
     # anonymous function assigned to a name: const Foo = () => {} / { key: fn }
     p = _parent(n)
+    while p is not None and _kind(p) == "parenthesized_expression":
+        p = _parent(p)
     if p:
-        for fld in ("name", "key", "left"):
+        for fld in ("name", "key", "left", "pattern", "property"):
             pf = _field(p, fld)
             if pf:
-                return _clean(_text(pf, src))
+                return _name(pf, src)
+    if p is not None and _kind(p) == "export_statement" and any(_kind(c) == "default" for c in _children(p)):
+        return "default"  # `export default () => 42`, `export default function () {}`
     if _kind(n) in _ANON:  # an anonymous function's first identifier is a parameter, not a name
         return None
     for c in _children(n):  # fallback: first identifier-ish child (named defs only)
         if _kind(c) in _NAME_KINDS:
-            return _clean(_text(c, src))
+            return _name(c, src)
     return None
 
 
@@ -240,7 +257,253 @@ def _callee_name(n, src):
         if _kind(x) in _NAME_KINDS:
             last = x
         stack.extend(reversed(_children(x)))
-    return _clean(_text(last, src)) if last else None
+    return _name(last, src) if last else None
+
+
+def _type_only(n):
+    return any(_kind(c) == "type" for c in _children(n))
+
+
+def _span(n):
+    return _v(n.start_byte), _v(n.end_byte), _kind(n)
+
+
+def _js_name(n, src):
+    if _kind(n) == "string":
+        value = _text(n, src)[1:-1]
+        return value if "\\" not in value else None
+    return _text(n, src)
+
+
+def _specifiers(n, src):
+    for child in _children(n):
+        if _kind(child) not in {"import_specifier", "export_specifier"} or _type_only(child):
+            continue
+        name = _field(child, "name")
+        alias = _field(child, "alias")
+        if name is not None:
+            yield _js_name(name, src), _js_name(alias if alias is not None else name, src)
+
+
+_JS_FUNCS = {"function_declaration", "generator_function_declaration", "function_expression",
+             "generator_function", "function", "arrow_function"}
+_JS_CLASSES = {"class_declaration", "class", "abstract_class_declaration"}
+_JS_IDS = {"identifier", "type_identifier", "property_identifier", "private_property_identifier",
+           "shorthand_property_identifier", "shorthand_property_identifier_pattern",
+           "statement_identifier", "namespace_identifier"}
+_JS_TYPES = {"type_annotation", "type_arguments", "type_parameters", "type_alias_declaration",
+             "interface_declaration", "type_query", "implements_clause"}
+_JS_SPECS = {"import_clause", "export_clause", "namespace_export"}
+
+
+def _unparen(n):
+    while n is not None and _kind(n) == "parenthesized_expression":
+        inner = [c for c in _children(n) if _kind(c) not in {"(", ")", "comment"}]
+        n = inner[0] if len(inner) == 1 else None
+    return n
+
+
+def _pattern_names(n, src):
+    stack = [n] if n is not None else []
+    while stack:
+        node = stack.pop()
+        kind = _kind(node)
+        if kind in {"identifier", "shorthand_property_identifier_pattern"}:
+            yield _text(node, src)
+        elif kind in {"object_pattern", "array_pattern", "rest_pattern"}:
+            stack.extend(_children(node))
+        elif kind in {"pair_pattern", "assignment_pattern", "object_assignment_pattern"}:
+            target = _field(node, "value" if kind == "pair_pattern" else "left")
+            if target is not None:
+                stack.append(target)
+
+
+def _has_child(n, *kinds):
+    return any(_kind(c) in kinds for c in _children(n))
+
+
+def _static_methods(cls, src, definitions):
+    body = _field(cls, "body")
+    if _kind(cls) == "class" or body is None or _has_child(cls, "decorator"):
+        return {}, set()
+    class_name = _text(_field(cls, "name"), src)
+    names, methods = set(), {}
+    for member in _children(body):
+        if _kind(member) in {"{", "}", ";", "comment"}:
+            continue
+        key = _field(member, "name") or _field(member, "property")
+        if key is None or _kind(key) not in {"property_identifier", "private_property_identifier"}:
+            return {}, set()
+        name = _text(key, src)
+        if name in names:
+            return {}, set()
+        names.add(name)
+        if _kind(member) == "method_definition" and _has_child(member, "static") \
+                and not _has_child(member, "get", "set", "decorator"):
+            methods[name] = definitions.get(_span(member))
+    stack = [body]
+    while methods and stack:
+        node = stack.pop()
+        if (_kind(node) in {"this", "super", "decorator"}
+                or (_kind(node) in _JS_IDS and _text(node, src) == class_name)):
+            return {}, set()
+        stack.extend(_children(node))
+    return methods, names
+
+
+def _js_write_members(target, src):
+    stack = [target]
+    while stack:
+        node = stack.pop()
+        if node is None:
+            continue
+        kind = _kind(node)
+        if kind == "member_expression":
+            prop = _field(node, "property")
+            if prop is not None:
+                yield _text(prop, src)
+        elif kind == "subscript_expression":
+            index = _field(node, "index")
+            if index is not None and _kind(index) == "string":
+                if (name := _js_name(index, src)) is not None:
+                    yield name
+        elif kind in {"object_pattern", "array_pattern", "rest_pattern"}:
+            stack.extend(_children(node))
+        elif kind in {"pair_pattern", "assignment_pattern", "object_assignment_pattern"}:
+            stack.append(_field(node, "value" if kind == "pair_pattern" else "left"))
+        elif kind in {"parenthesized_expression", "as_expression", "non_null_expression",
+                      "satisfies_expression", "type_assertion"}:
+            stack.extend(_children(node))
+
+
+def _js_bindings(root, src, resolve, esm):
+    """Collect module declarations and explicit export names."""
+    bindings, declared, alias, reexp, star, dependencies = {}, set(), {}, {}, [], set()
+    allowed = set()
+    opaque = False
+
+    def add(name, kind, value):
+        key = _text(name, src)
+        bindings[key] = (kind, value) if key not in bindings else ("duplicate", None)
+        allowed.add(_span(name))
+
+    def export(name):
+        nonlocal opaque
+        if name is None or name in declared:
+            opaque = True
+        declared.add(name)
+
+    for stmt in _children(root):
+        kind = _kind(stmt)
+        if kind == "import_statement":
+            if _type_only(stmt):
+                continue
+            source = _field(stmt, "source")
+            if source is None:
+                continue
+            esm = True
+            target = resolve(_js_name(source, src))
+            for clause in (c for c in _children(stmt) if _kind(c) == "import_clause"):
+                for child in _children(clause):
+                    ck = _kind(child)
+                    if ck == "identifier":
+                        add(child, "import", (target, "default"))
+                    elif ck == "namespace_import":
+                        name = next((c for c in _children(child) if _kind(c) == "identifier"), None)
+                        if name is not None:
+                            add(name, "namespace", target)
+                    elif ck == "named_imports":
+                        for spec in _children(child):
+                            local = _field(spec, "alias") or _field(spec, "name")
+                            remote = _field(spec, "name")
+                            if _kind(spec) == "import_specifier" and not _type_only(spec) \
+                                    and local is not None and remote is not None:
+                                add(local, "import", (target, _js_name(remote, src)))
+            continue
+        exported = kind == "export_statement"
+        decl, default = stmt, False
+        if exported:
+            if _type_only(stmt):
+                continue
+            esm = True
+            default = _has_child(stmt, "default")
+            decl = _field(stmt, "declaration")
+            source = _field(stmt, "source")
+            target = resolve(_js_name(source, src)) if source is not None else None
+            clause = next((c for c in _children(stmt) if _kind(c) == "export_clause"), None)
+            namespace = next((c for c in _children(stmt) if _kind(c) == "namespace_export"), None)
+            if clause is not None:
+                for local, public in _specifiers(clause, src):
+                    export(public)
+                    if source is None:
+                        alias[public] = local
+                    else:
+                        reexp[public] = target, local
+                        dependencies.add(target)
+            elif namespace is not None:
+                name = next((c for c in _children(namespace) if _kind(c) in _JS_IDS | {"string"}), None)
+                export(_js_name(name, src) if name is not None else None)
+                dependencies.add(target)
+            elif source is not None:
+                star.append(target)
+            elif default:
+                export("default")
+            elif decl is None:
+                opaque = True
+        if decl is None:
+            continue
+        dk = _kind(decl)
+        name = _field(decl, "name")
+        if dk in _JS_FUNCS | _JS_CLASSES and name is not None:
+            add(name, "class" if dk in _JS_CLASSES else "definition", decl)
+            if exported:
+                local = _text(name, src)
+                if not default:
+                    export(local)
+                alias["default" if default else local] = local
+        elif dk in {"lexical_declaration", "variable_declaration"}:
+            constant = _has_child(decl, "const")
+            for child in _children(decl):
+                if _kind(child) != "variable_declarator":
+                    continue
+                pattern = _field(child, "name")
+                value = _unparen(_field(child, "value"))
+                local = _text(pattern, src) if pattern is not None and _kind(pattern) == "identifier" else None
+                if constant and local:
+                    vk = _kind(value) if value is not None else ""
+                    add(pattern, "class" if vk in _JS_CLASSES else "definition", value)
+                if exported:
+                    for exported_name in _pattern_names(pattern, src):
+                        export(exported_name)
+                        alias[exported_name] = exported_name
+        elif exported and name is not None and dk not in _JS_TYPES:
+            export(_text(name, src))
+        elif exported and not default and dk not in _JS_TYPES:
+            opaque = True
+
+    for local in alias.values():
+        entry = bindings.get(local)
+        if entry and entry[0] == "import":
+            dependencies.add(entry[1][0])
+        elif entry and entry[0] == "namespace":
+            dependencies.add(entry[1])
+    return bindings, allowed, declared, alias, reexp, star, dependencies, esm and not opaque
+
+
+def _js_call(n, src):
+    kind = _kind(n)
+    target = _field(n, "function" if kind == "call_expression" else "constructor")
+    args = _field(n, "arguments")
+    if target is None or args is None or _kind(args) != "arguments" or _has_child(n, "?.", "optional_chain"):
+        return None
+    tk = _kind(target)
+    if tk == "identifier":
+        return target, None
+    if tk == "member_expression" and not _has_child(target, "?.", "optional_chain"):
+        obj, prop = _field(target, "object"), _field(target, "property")
+        if obj is not None and prop is not None and _kind(obj) == "identifier" and _kind(prop) == "property_identifier":
+            return obj, _text(prop, src)
+    return None
 
 
 def extract(path: Path, rel: str, resolver=None) -> dict:
@@ -251,74 +514,151 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         return {"nodes": [], "edges": []}
     try:
         parser = _parser(lang)
-        raw = path.read_bytes()
-        text = raw.decode("utf-8", "replace")
+        src = path.read_bytes()
         try:
-            tree = parser.parse(text)          # bundled binding wants str
+            tree = parser.parse(src)
         except TypeError:
-            tree = parser.parse(raw)           # upstream py-tree-sitter wants bytes
+            tree = parser.parse(src.decode("utf-8", "replace"))
     except Exception:
         return {"nodes": [], "edges": []}
 
-    src = raw
-    nodes: list[dict] = []
-    edges: list[dict] = []
-    seen: set[str] = set()
-    defs_by_name: dict[str, str] = {}
-    calls: list[tuple[str, str]] = []
     mod = f"module:{rel}"
-    nodes.append({"id": mod, "label": rel, "type": "module", "file_type": lang, "source_file": rel})
+    nodes = [{"id": mod, "label": rel, "type": "module", "file_type": lang, "source_file": rel}]
+    edges, seen, defs, definitions, calls = [], set(), {}, {}, []
+    duplicate_defs = set()
+    root = _root(tree)
+    is_js = lang in TS_LANGS
 
-    def add_def(n, kind, container):
-        nm = _hcl_name(n, src) if kind == "block" else _def_name(n, src)
-        if not nm:
-            return container
-        line = _row(n) + 1
-        nid = f"{lang}:{rel}:{nm}#L{line}"
-        if nid not in seen:
-            seen.add(nid)
-            nodes.append({"id": nid, "label": nm, "type": "resource" if kind == "block" else kind,
-                          "file_type": lang, "source_file": rel, "source_location": f"L{line}"})
-            edges.append({"source": container, "target": nid, "relation": "defines",
-                          "confidence": "EXTRACTED"})
-            defs_by_name.setdefault(nm, nid)
-        return nid
+    def resolve_js(spec):
+        hit = resolver.resolve_ts(rel, spec, certain=True) if resolver and spec else None
+        return hit if hit and EXT_LANG.get(Path(hit).suffix.lower()) in TS_LANGS else None
 
-    stack = [(_root(tree), mod)]
+    allowed, unsafe, qualified, identifiers = set(), set(), set(), set()
+    escaped, extends, with_statement = False, False, False
+    member_writes = set()
+    if is_js:
+        bindings, allowed, declared, alias, reexp, star, dependencies, esm = _js_bindings(
+            root, src, resolve_js, path.suffix.lower() in {".mjs", ".mts"})
+
+    stack = [(root, mod, False)]
     visited = 0
     while stack and len(nodes) < _MAX_NODES and visited < _MAX_VISIT:
         visited += 1
-        n, container = stack.pop()
+        n, container, nonvalue = stack.pop()
         k = _kind(n)
+        if k == "comment" or (is_js and not _v(getattr(n, "is_named", True))):
+            continue
         nxt = container
-        if k in _DEFS:
-            nxt = add_def(n, _DEFS[k], container)
-        elif k == "block" and lang in _HCL:
-            nxt = add_def(n, "block", container)
-        elif k in _IMPORTS:
-            for m in _import_target(n, src):
-                r = resolver.resolve_ts(rel, m) if (resolver and lang in TS_LANGS) else None
-                edges.append({"source": mod, "target": f"module:{r}" if r else f"extmodule:{m}",
+        nonvalue = nonvalue or (is_js and k in _JS_TYPES | _JS_SPECS)
+        if is_js:
+            with_statement |= k == "with_statement"
+            if k in {"assignment_expression", "augmented_assignment_expression", "for_in_statement"}:
+                member_writes.update(_js_write_members(_field(n, "left"), src))
+            elif k == "update_expression" or (k == "unary_expression" and _has_child(n, "delete")):
+                member_writes.update(_js_write_members(_field(n, "argument"), src))
+        if is_js and k in _JS_IDS:
+            name = _text(n, src)
+            escaped |= "\\u" in name
+            identifiers.add(name)
+            if not nonvalue and _span(n) not in allowed:
+                unsafe.add(name)
+        if k in _DEFS or (is_js and k in _JS_FUNCS | _JS_CLASSES) or (k == "block" and lang in _HCL):
+            name = _hcl_name(n, src) if k == "block" else _def_name(n, src)
+            if name:
+                line = _row(n) + 1
+                nxt = f"{lang}:{rel}:{name}#L{line}"
+                definitions[_span(n)] = nxt
+                if nxt not in seen:
+                    seen.add(nxt)
+                    typ = _DEFS.get(k, "class" if k in _JS_CLASSES else "function")
+                    if k == "block":
+                        typ = "resource"
+                    nodes.append({"id": nxt, "label": name, "type": typ, "file_type": lang,
+                                  "source_file": rel, "source_location": f"L{line}"})
+                    edges.append({"source": container, "target": nxt, "relation": "defines",
+                                  "confidence": "EXTRACTED"})
+                    defs.setdefault(name, nxt)
+                elif is_js:
+                    duplicate_defs.add(nxt)
+        elif k in _IMPORTS or (is_js and k == "export_statement" and _field(n, "source") is not None):
+            source = _field(n, "source") if is_js else None
+            specs = [_clean(_text(source, src))] if source is not None else _import_target(n, src)
+            for spec in specs:
+                target = resolver.resolve_ts(rel, spec, certain=True) if resolver and is_js else None
+                edges.append({"source": mod, "target": f"module:{target}" if target else f"extmodule:{spec}",
                               "relation": "imports", "confidence": "EXTRACTED"})
+            if not is_js:
+                continue
+        elif is_js and k == "class_heritage":
+            extends |= _has_child(n, "extends", "extends_clause")
         elif k in _CALLS:
-            nm = _callee_name(n, src)
-            if nm:
-                calls.append((container, nm))
-        for c in _children(n):
-            stack.append((c, nxt))
+            if is_js:
+                ref = _js_call(n, src) if not nonvalue and k in {"call_expression", "new_expression"} else None
+                if ref:
+                    receiver, member = ref
+                    name = _text(receiver, src)
+                    allowed.add(_span(receiver))
+                    if member is not None:
+                        qualified.add(name)
+                    calls.append((container, name, member))
+            elif name := _callee_name(n, src):
+                calls.append((container, name, None))
+        stack.extend((c, nxt, nonvalue) for c in _children(n))
 
-    for caller, nm in calls:  # resolve within-file calls only
-        tgt = defs_by_name.get(nm)
-        if tgt and tgt != caller:
-            edges.append({"source": caller, "target": tgt, "relation": "calls",
+    def call(caller, target):
+        if target and target != caller:
+            edges.append({"source": caller, "target": target, "relation": "calls",
                           "confidence": "INFERRED", "confidence_score": 0.8})
 
-    # de-dup extmodule import edges
-    uniq, ek = [], set()
-    for e in edges:
-        key = (e["source"], e["target"], e["relation"])
-        if key in ek:
-            continue
-        ek.add(key)
-        uniq.append(e)
-    return {"nodes": nodes, "edges": uniq}
+    frag = {"nodes": nodes, "edges": edges}
+    if not is_js:
+        for caller, name, _ in calls:
+            call(caller, defs.get(name))
+    elif not stack and not escaped and not with_statement and not _has_error(root):
+        esm = (esm and path.suffix.lower() not in {".cjs", ".cts"}
+               and not (identifiers & {"module", "exports", "require"}))
+        definitions = {key: nid for key, nid in definitions.items() if nid not in duplicate_defs}
+        local_defs, imported, namespaces, classes = {}, {}, {}, {}
+        for name, (kind, value) in bindings.items():
+            if name in unsafe or (name in qualified and kind not in {"class", "namespace"}):
+                continue
+            if kind in {"definition", "class"} and value is not None:
+                if target := definitions.get(_span(value)):
+                    local_defs[name] = target
+                    if kind == "class":
+                        classes[name] = value
+            elif kind == "import" and value[0] and value[1] is not None:
+                imported[name] = value
+            elif kind == "namespace" and value:
+                namespaces[name] = value
+
+        pending, static_calls, static = [], [], {}
+        exported = set(alias.values())
+        for caller, name, member in calls:
+            if caller in duplicate_defs:
+                continue
+            if member is None:
+                call(caller, local_defs.get(name))
+                if name in imported:
+                    pending.append([caller, *imported[name], name])
+            elif name in namespaces:
+                pending.append([caller, namespaces[name], member, member])
+            elif name in classes:
+                if name not in static:
+                    static[name] = _static_methods(classes[name], src, definitions)
+                methods, members = static[name]
+                if target := methods.get(member):
+                    static_calls.append((caller, target, members, name in exported or not esm))
+
+        frag["xref"] = {"rel": rel, "exports": {}, "alias": alias, "locals": local_defs,
+                        "declared": declared, "imported": imported, "reexp": reexp, "star": star,
+                        "pending": pending, "esm": esm, "export_deps": dependencies,
+                        "extends": extends, "static_calls": static_calls}
+    else:
+        frag["xref"] = {"rel": rel, "pending": [], "extends": extends or escaped or bool(stack)
+                        or _has_error(root), "esm": False}
+    if member_writes:
+        frag["member_writes"] = member_writes
+
+    frag["edges"] = list({(e["source"], e["target"], e["relation"]): e for e in edges}.values())
+    return frag

@@ -52,9 +52,14 @@ def list_graphs(vault_path: Path) -> list[dict]:
             continue
         try:
             g = json.loads(p.read_text(encoding="utf-8"))
-            meta = g.get("graph", {}) if isinstance(g, dict) else {}
         except Exception:
-            meta = {}
+            g = None
+        # Only node-link graphs are listed: a manifest or any other JSON kept beside them in
+        # .graph/ is not a graph, and one such file must not break the listing for the rest.
+        if not (isinstance(g, dict) and isinstance(g.get("nodes"), list)
+                and isinstance(g.get("links"), list)):
+            continue
+        meta = g.get("graph") if isinstance(g.get("graph"), dict) else {}
         prov = manifest.read(p, contain_to=base)
         out.append({"name": p.stem, "nodes": meta.get("node_count"),
                     "edges": meta.get("edge_count"), "communities": meta.get("communities"),
@@ -79,6 +84,11 @@ def _node_view(G, nid: str) -> dict:
             "file_type": d.get("file_type"), "source_file": d.get("source_file"),
             "source_location": d.get("source_location"), "community": d.get("community"),
             "degree": G.degree(nid)}
+
+
+def _edge_view(G, source: str, target: str) -> dict:
+    return {"relation": None, "confidence": None, **G.edges[source, target],
+            "source": source, "target": target}
 
 
 def query(vault_path: Path, name: str, text: str, limit: int = 50) -> list[dict]:
@@ -110,13 +120,7 @@ def neighbors(vault_path: Path, name: str, node_id: str, depth: int = 1,
                 pairs += [(p, n) for p in G.predecessors(n)]
             for u, v in pairs:
                 if (u, v) not in edges:
-                    d = G.edges[u, v]
-                    view = {"source": u, "target": v, "relation": d.get("relation"),
-                            "confidence": d.get("confidence")}
-                    # one edge per pair: a pair related in several ways lists them all here
-                    if d.get("relations"):
-                        view["relations"] = list(d["relations"])
-                    edges[(u, v)] = view
+                    edges[(u, v)] = _edge_view(G, u, v)
                 other = v if u == n else u
                 if other not in seen:
                     seen.add(other)
@@ -150,7 +154,9 @@ def shortest_path(vault_path: Path, name: str, source: str, target: str) -> dict
         path = nx.shortest_path(G.to_undirected(), source, target)
     except nx.NetworkXNoPath:
         raise ValueError(f"no_path: {source} -> {target}")
-    return {"path": path, "length": len(path) - 1}
+    edges = [_edge_view(G, u, v) if G.has_edge(u, v) else _edge_view(G, v, u)
+             for u, v in zip(path, path[1:])]
+    return {"path": path, "length": len(path) - 1, "edges": edges}
 
 
 def stats(vault_path: Path, name: str) -> dict:

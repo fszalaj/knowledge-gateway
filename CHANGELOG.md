@@ -5,9 +5,29 @@ All notable changes to knowledge-gateway. Consumers track the **PyPI** package
 per-repo re-pin). Every release is also an immutable `vX.Y.Z` tag for pinning/audit.
 Persistent installations update through their configured updater or an explicit reinstall.
 
-## Unreleased
+## v0.15.0 - 2026-12-15
+
+### Added
+- Cross-file calls through certain Python imports and JS/TS named, default and namespace imports.
+  The graph records their count in `graph.calls_cross_file`.
+- TS/JS re-exports add import edges.
+
+### Changed
+- Python imports need one candidate across repository roots and inert package initializers.
+  Dynamic import names, namespaces and competing layouts leave imports uncertain.
+- Python imported calls need a single stable module binding. Syntactic call sites after
+  unconditional control flow still produce edges.
+- JS/TS call links require simple top-level bindings. Star barrels require known ESM providers
+  and a unique export. Escaped identifiers, nested stars and ambiguous method receivers leave
+  calls unresolved.
 
 ### Fixed
+- Keep all edge attributes in neighbor and shortest-path results.
+- Suppress Python and JS/TS call links when repository-wide writes can replace
+  their targets. Reject ambiguous JS/TS stems and unsafe star sources.
+- Honor Python source encodings and mark deferred or undecodable imports uncertain.
+- `list_graphs` skips JSON in `.graph/` that is not a node-link graph (for example a manifest)
+  instead of failing the whole listing.
 - Cap `tree-sitter-language-pack` below 2.0 in the `graph`, `graph-all`, `all` and `dev` extras: the 2.0.0 release
   (2026-12) breaks the tree-sitter extraction tests, so installs that resolve fresh (`pip install -e .[dev]`) failed.
 

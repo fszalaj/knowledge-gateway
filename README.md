@@ -188,6 +188,35 @@ into structure:
 | Apps and APIs (Appsmith, HTTP files, ASP.NET Core) | pages, queries and requests, endpoints, and which client calls which endpoint |
 | Dependency manifests | packages and project references |
 
+A `calls` edge represents a syntactic call site. A call after `return` or `raise`
+can still have an edge. An edge provides no proof of execution. Calls that reach
+a definition in another file carry `scope: cross_file`.
+
+A Python import needs a unique first-party module across repository directories.
+Each package initializer on its path may contain only a docstring, comments and
+`from __future__` imports. Namespace packages, competing targets and deferred
+imports are uncertain. A reserved name such as `sys`, `importlib`, `globals` or
+`lazy` makes every import in that file uncertain. Reflective access can taint
+literal attribute names. Dunder modules, symlinked candidates, dotted source
+roots and undecodable sources are uncertain. Writes to first-party modules,
+packages or the module cache can make imports uncertain across the repository.
+Uncertain import edges carry `dynamic_path: true`, including in neighbor and
+shortest-path results. An imported call needs a single module binding.
+Decorated definitions and names starting with `__` cannot be call targets.
+Attribute writes suppress matching call targets across the repository.
+Star imports suppress imported call links in their file.
+
+JS/TS calls use top-level functions, classes and plain `const` declarations.
+Names may appear in direct calls, import and export lists, and type positions.
+Named imports, default imports and direct calls through an imported namespace
+can reach a definition through named re-exports. A star barrel requires known
+repository ESM sources with no nested stars and exactly one provider of the name.
+Module resolution needs a single file per stem. Identifier escapes and `with`
+statements suppress call links for the file. Static method calls require a class
+declaration with plain, unique members and a stable receiver. References to the
+class name inside its body and member writes anywhere in the repository make
+its static calls uncertain. Calls on `this`, `super` and object instances are omitted.
+
 The dedicated passes store names and references, not values: variable, secret, header and
 body values are left out. Import specifiers are kept as written, so a URL import keeps its query
 string; the graph is not a secret scrubber.
