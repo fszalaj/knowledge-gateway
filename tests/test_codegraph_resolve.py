@@ -664,13 +664,31 @@ _CPYTHON_CASES = {
         {"app/__init__.py": "for sub in [1]:\n    pass\n", "app/sub.py": "",
          "app/run.py": "import sys\nfrom . import sub\nprint(sys.modules['app'].__file__)\n"},
         ["-c", "import app.run"], "app/run.py", None, None),
+    "an import after return never runs": (
+        {"scripts/run.py": _LIB + "def g():\n    return\n    import h\ng()\nsys.path.insert(0, LIB)\nimport h"
+                           + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", None),
+    "a suppressed error skips the rest of the with": (
+        {"scripts/run.py": _LIB + "import contextlib\nwith contextlib.suppress(ValueError):\n    int('x')\n"
+                                  "    import h\nsys.path.insert(0, LIB)\nimport h" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", None),
+    "a generator body runs at next()": (
+        {"scripts/run.py": _LIB + "def load():\n    import h\n    yield h\ng = load()\nsys.path.insert(0, LIB)\nnext(g)"
+                           + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+    "a walrus in the package binds its attribute": (
+        {"app/__init__.py": "if (sub := 1):\n    pass\n", "app/sub.py": "",
+         "app/run.py": "import sys\nfrom . import sub\nprint(sys.modules['app'].__file__)\n"},
+        ["-c", "import app.run"], "app/run.py", None, "app/sub.py"),
+    "a match capture in the package may bind its attribute": (
+        {"app/__init__.py": "match 1:\n    case sub:\n        pass\n", "app/sub.py": "",
+         "app/run.py": "import sys\nfrom . import sub\nprint(sys.modules['app'].__file__)\n"},
+        ["-c", "import app.run"], "app/run.py", None, None),
 }
 
 # the cases whose edge the builder must mark `dynamic_path` (it may be the static guess); every
 # other case must resolve to CPython's file without the flag
 _CPYTHON_DYNAMIC = {
-    "a first load in a called function wins in another function",
-    "a first load in a function module code called wins over a later module import",
     "a conditional expression with one unknown arm is not the known arm",
     "a function called only under a condition did not load the module",
     "an import that does not run does not load the module",
@@ -678,13 +696,14 @@ _CPYTHON_DYNAMIC = {
     "a namespace package follows the current path",
     "a name the package binds in some branches only",
     "a loop target in the package is its attribute",
+    "an import after return never runs",
+    "a suppressed error skips the rest of the with",
+    "a generator body runs at next()",
+    "a match capture in the package may bind its attribute",
     # a module reused after a later edit, an edit in a function, a conditional rebinding or an
     # index whose place depends on the interpreter: run time decides, the static guess is flagged
-    "a deferred multi-name import is the cached module",
     "a function's own insert runs after the module's",
     "a global changed before the function is called",
-    "a loaded package keeps its own submodules",
-    "a module-level re-import is the cached module",
     "an insert in an uncalled function does not affect another function",
     "an unexecuted branch does not rebind",
     "negative insert lands behind the script",

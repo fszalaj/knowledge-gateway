@@ -260,10 +260,25 @@ def _class_owned(tree) -> set:
     return out
 
 
+_ENDS = (ast.Return, ast.Raise, ast.Continue, ast.Break)
+
+
+def _reached(body: list) -> list:
+    """The statements of `body` control can reach: up to the first `return`, `raise`,
+    `continue` or `break`, which ends it."""
+    out = []
+    for st in body:
+        out.append(st)
+        if isinstance(st, _ENDS):
+            break
+    return out
+
+
 def always_run(tree) -> set:
     """ids of the statements that run whenever their scope (module, function or class body) runs:
     not under `if`, a loop, `match`, `try` or an `except` (an earlier statement of a `try` body
-    may raise), but inside `with`."""
+    may raise), not after a `return` or `raise`, and in a `with` only its first statement (a
+    context manager such as `contextlib.suppress` may swallow an exception and skip the rest)."""
     runs: set = set()
     stack = [tree]
     while stack:
@@ -272,13 +287,30 @@ def always_run(tree) -> set:
                 isinstance(x, ast.ClassDef) and id(x) in runs):
             # a function body runs whenever the function does; a class body only when its class
             # statement surely runs
-            runs.update(id(st) for st in x.body)
+            runs.update(id(st) for st in _reached(x.body))
             stack.extend(x.body)
             continue
-        if isinstance(x, (ast.With, ast.AsyncWith)) and id(x) in runs:
-            runs.update(id(st) for st in x.body)
+        if isinstance(x, (ast.With, ast.AsyncWith)) and id(x) in runs and x.body:
+            runs.add(id(x.body[0]))
         stack.extend(c for c in ast.iter_child_nodes(x) if isinstance(c, ast.stmt))
     return runs
+
+
+def _generators(tree) -> set:
+    """ids of the functions whose body holds `yield`: calling one only builds a generator."""
+    out = set()
+    for d in ast.walk(tree):
+        if not isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        todo = list(ast.iter_child_nodes(d))
+        while todo:
+            n = todo.pop()
+            if isinstance(n, (ast.Yield, ast.YieldFrom)):
+                out.add(id(d))
+                break
+            if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                todo.extend(ast.iter_child_nodes(n))
+    return out
 
 
 def first_calls(tree, fn_of: dict, unknown: set | None = None) -> dict:
@@ -330,7 +362,7 @@ def first_calls(tree, fn_of: dict, unknown: set | None = None) -> dict:
 
     out: dict = {}
     inner: dict = {}
-    unsure: set = set()
+    unsure: set = set(top & _generators(tree))  # its body runs at some later `next()`
     for n in ast.walk(tree):
         if not (isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in by_name):
             continue
@@ -563,6 +595,18 @@ def package_binds(tree) -> tuple:
             if sure:
                 maybe.difference_update(found)
         for st in body:
+            # `if (sub := 1):`, `x = (sub := 1)`: a walrus in the statement's own expressions
+            walrus, todo = [], [c for c in ast.iter_child_nodes(st) if isinstance(c, ast.expr)]
+            while todo:
+                e = todo.pop()
+                if isinstance(e, ast.NamedExpr) and isinstance(e.target, ast.Name):
+                    walrus.append(e.target.id)
+                if not isinstance(e, ast.Lambda):
+                    todo.extend(c for c in ast.iter_child_nodes(e) if isinstance(c, ast.expr))
+            if walrus:
+                bind(walrus)
+            if isinstance(st, (ast.With, ast.AsyncWith)):
+                bind(targets([i.optional_vars for i in st.items if i.optional_vars is not None]))
             if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 bind([st.name])
             elif isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
@@ -584,6 +628,7 @@ def package_binds(tree) -> tuple:
                       if a.name != "*" and not (own and (a.asname or a.name) == a.name)])
             elif isinstance(st, ast.If) and isinstance(st.test, ast.Constant):
                 visit(st.body if st.test.value else st.orelse, sure)
+                continue
             elif isinstance(st, (ast.With, ast.AsyncWith)):
                 visit(st.body, sure)
             elif isinstance(st, (ast.If, ast.For, ast.AsyncFor, ast.While)):
@@ -595,9 +640,16 @@ def package_binds(tree) -> tuple:
             elif isinstance(st, (ast.Try, getattr(ast, "TryStar", ast.Try))):
                 for part in (st.body, *[h.body for h in st.handlers], st.orelse):
                     visit(part, False)
+                for h in st.handlers:  # `except E as sub`: bound, then deleted at the end
+                    if h.name and h.name in names:
+                        maybe.add(h.name)
                 visit(st.finalbody, sure)
             elif isinstance(st, getattr(ast, "Match", ())):
                 for case in st.cases:
+                    caught = [n.name for n in ast.walk(case.pattern)
+                              if isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name]
+                    caught += [n.rest for n in ast.walk(case.pattern) if isinstance(n, ast.MatchMapping) and n.rest]
+                    maybe.update(c for c in caught if c not in names)  # `case sub:` when it matches
                     visit(case.body, False)
 
     visit(tree.body if tree is not None else [], True)

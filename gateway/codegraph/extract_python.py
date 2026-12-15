@@ -166,6 +166,14 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         """`pyimport.load_point` for an import node."""
         return pyimport.load_point(path_edits, loads, (n.lineno, n.col_offset), function_of(sc), dotted)
 
+    def reuse(dotted: str, at: tuple):
+        """`reused` for `import_is_dynamic`: only a namespace package's search path follows a later
+        path edit; a regular package or module already loaded keeps its directory."""
+        if at[5] is None or resolver is None:
+            return at[5]
+        top = resolver.resolve_py_abs(dotted.split(".")[0], rel, *at[:3])
+        return None if top else at[5]
+
     def own(n, sc) -> tuple:
         """(position, function, run_at) of the import node itself, for a namespace reused later."""
         return pyimport.load_point(path_edits, {}, (n.lineno, n.col_offset), function_of(sc), "")[:3]
@@ -227,7 +235,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         if isinstance(n, ast.Import):
             for a in n.names:
                 at = when(n, sc, a.name)
-                dyn = bool(resolver) and resolver.import_is_dynamic(rel, at[1], at[3], at[4], at[5])
+                dyn = bool(resolver) and resolver.import_is_dynamic(rel, at[1], at[3], at[4], reuse(a.name, at))
                 r = resolver.resolve_py_abs(a.name, rel, *at[:3], use=own(n, sc) if at[5] else None) \
                     if resolver else None
                 _imp(f"module:{r}" if r else f"extmodule:{a.name.split('.')[0]}", dyn)
@@ -240,7 +248,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                     ev(sc, name, "local", None, n)
         elif isinstance(n, ast.ImportFrom):
             at = when(n, sc, n.module or "") if not n.level else ((n.lineno, n.col_offset), None, None, True, False, None)
-            dyn = bool(resolver) and not n.level and resolver.import_is_dynamic(rel, at[1], at[3], at[4], at[5])
+            dyn = bool(resolver) and not n.level and resolver.import_is_dynamic(
+                rel, at[1], at[3], at[4], reuse(n.module or "", at))
             use = own(n, sc) if at[5] else None
             at = at[:3]
             names = [al.name for al in n.names]

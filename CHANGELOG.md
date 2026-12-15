@@ -77,6 +77,10 @@ Persistent installations update through their configured updater or an explicit 
   namespace package reused after a path edit searches the current path; a package name bound only
   in some branches or by a loop gives both the attribute and the submodule edge, flagged; a bare
   annotation binds nothing; repeated `D = D` assignments are worked out once.
+  Statements after `return` or `raise`, and in a `with` after its first statement, may not run; a
+  generator's body runs at `next()`, not at the call; a walrus, `with ... as`, `match` capture or
+  `except ... as` in a package's `__init__.py` binds (or may bind) its name; a regular package or
+  module loaded earlier keeps its directory, so only a reused namespace package is flagged.
 - Python: insert indexes other than 0 and 1, path edits inside expressions, entries of unknown type,
   names rebound by `match` or an import, possible first loads and modules reused after a later path
   edit make imports dynamic; `Path` entries are skipped; paths above the repository root resolve to
