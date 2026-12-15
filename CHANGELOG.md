@@ -5,7 +5,7 @@ All notable changes to knowledge-gateway. Consumers track the **PyPI** package
 per-repo re-pin). Every release is also an immutable `vX.Y.Z` tag for pinning/audit.
 Persistent installations update through their configured updater or an explicit reinstall.
 
-## Unreleased
+## v0.15.0 - 2026-12-15
 
 ### Added
 - Cross-file calls through certain Python imports and JS/TS named, default and namespace imports.
