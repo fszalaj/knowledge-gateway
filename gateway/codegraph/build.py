@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import (extract_ansible, extract_appsmith, extract_aspnet, extract_beanstalk,
                extract_bicep, extract_docker, extract_fabric, extract_ghactions, extract_http,
-               extract_jenkins, extract_k8s, extract_manifests, extract_python, pyimport, resolve,
+               extract_jenkins, extract_k8s, extract_manifests, extract_python, resolve,
                treesitter)
 
 SCHEMA_VERSION = 1
@@ -88,7 +88,7 @@ class _ExportIndex:
             path.add(key)
             rel, name = key
             x = self.xrefs.get(rel)
-            if x is None or x.get("esm") is False:
+            if x is None or x.get("esm") is False or any(src not in self.star_sources for src in x["star"]):
                 break
             if name in x["exports"]:
                 hit = x["exports"][name]
@@ -103,8 +103,7 @@ class _ExportIndex:
                 key = tuple(x["imported"][local])
             elif name in x["reexp"]:
                 key = tuple(x["reexp"][name])
-            elif (name != "default" and name not in x.get("declared", ())
-                  and all(src in self.star_sources for src in x["star"])):
+            elif name != "default" and name not in x.get("declared", ()):
                 providers = {src for src in x["star"] if name in self.xrefs[src]["declared"]}
                 if len(providers) != 1:
                     break
@@ -147,8 +146,10 @@ def _merge_edge(G, e: dict) -> None:
         names = sorted(set(cur.get("relations") or [cur.get("relation")])
                        | {attrs.get("relation")} - {None})
         if cur.get("confidence") != "EXTRACTED" and attrs.get("confidence") == "EXTRACTED":
-            cur.clear()
             cur.update(attrs)
+        else:
+            for key, value in attrs.items():
+                cur.setdefault(key, value)
         cur["relations"] = names
         return
     G.add_edge(u, v, **attrs)
@@ -175,6 +176,10 @@ def _iter_files(root: Path, exclude: frozenset[str], include: frozenset[str]):
         # one prune rule shared with the Ansible pass: hidden dirs (.next, .venv, .git...),
         # build/vendor output, plus caller-supplied names. Do not descend.
         dirnames[:] = sorted(d for d in dirnames if not extract_ansible.skip_dir(d, exclude, include))  # sorted: deterministic output
+        for dirname in dirnames:
+            path = Path(dirpath) / dirname
+            if path.is_symlink():
+                yield path
         for fn in sorted(filenames):
             yield Path(dirpath) / fn
 
@@ -192,7 +197,8 @@ def build_graph(root, languages: list[str] | None = None,
     except ImportError:
         raise ValueError("graph_unavailable: install the [graph] extra (networkx) to build graphs")
 
-    root = Path(root).resolve()
+    source_root = Path(root).absolute()
+    root = source_root.resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"not_found: {root}")
     # Validate here, not in the CLI: graph_build reaches this function directly, and a
@@ -211,18 +217,27 @@ def build_graph(root, languages: list[str] | None = None,
     # imports at their real module:<rel> nodes (not phantom extmodule:<name> nodes).
     py_files: list[tuple] = []
     ts_files: list[tuple] = []
-    tree_rels = []
+    tree_rels, ts_rels = [], []
     for p in _iter_files(root, excl, keep):
         rel = p.relative_to(root).as_posix()
         tree_rels.append(rel)
+        suffix = p.suffix.lower()
+        if suffix in treesitter.LANG_EXTS:
+            ts_rels.append(rel)
+        if p.is_symlink():
+            try:
+                if p.is_dir() or not p.resolve().is_relative_to(root):
+                    continue
+            except (OSError, RuntimeError):
+                continue
         if p.suffix == ".py":
             py_files.append((p, rel))
-        elif p.suffix.lower() in treesitter.LANG_EXTS:
-            if languages and treesitter.EXT_LANG.get(p.suffix.lower()) not in languages:
+        elif suffix in treesitter.LANG_EXTS:
+            if languages and treesitter.EXT_LANG.get(suffix) not in languages:
                 continue
             ts_files.append((p, rel))
-    resolver = resolve.ImportResolver(root, [r for _, r in py_files] + [r for _, r in ts_files],
-                                      python_dirs=pyimport.all_dirs(tree_rels))
+    resolver = resolve.ImportResolver(source_root, [r for _, r in py_files] + [r for _, r in ts_files],
+                                      python_files=tree_rels, ts_files=ts_rels)
 
     # Phase 2: extract (repo-level passes + Python ast + tree-sitter), resolving imports.
     # The repo-level passes come first: the relationships they emit live between files, not
@@ -251,11 +266,17 @@ def build_graph(root, languages: list[str] | None = None,
             n_ts += 1
         fragments.append(frag)
 
+    written = resolver.python.written_members.union(*(f.get("member_writes", ()) for f in fragments))
+    blocked = {n["id"] for frag in fragments for n in frag["nodes"]
+               if n.get("file_type") == "python" and n["type"] in {"class", "function", "method"}
+               and n["label"].rsplit(".", 1)[-1] in written}
     G = nx.DiGraph()
     for frag in fragments:
         for n in frag["nodes"]:
             _merge_node(G, n)
         for e in frag["edges"]:
+            if e["relation"] == "calls" and e["target"] in blocked:
+                continue
             for end in (e["source"], e["target"]):
                 if end not in G:
                     G.add_node(end)
@@ -263,15 +284,17 @@ def build_graph(root, languages: list[str] | None = None,
 
     # Cross-file calls: joins every file's import bindings to the defs other files expose.
     xrefs = {f["xref"]["rel"]: f["xref"] for f in fragments if f.get("xref")}
-    if not any(x.get("extends") for x in xrefs.values()):
-        for x in xrefs.values():
-            for caller, target in x.get("public_static", ()):
-                if caller != target:
-                    _merge_edge(G, {"source": caller, "target": target, "relation": "calls",
-                                    "confidence": "INFERRED", "confidence_score": 0.8})
+    extends = any(x.get("extends") for x in xrefs.values())
+    for x in xrefs.values():
+        for caller, target, members, public in x.get("static_calls", ()):
+            if caller != target and written.isdisjoint(members) and not (public and extends):
+                _merge_edge(G, {"source": caller, "target": target, "relation": "calls",
+                                "confidence": "INFERRED", "confidence_score": 0.8})
     n_cross = 0
     for e in link_cross_file_calls(xrefs):
         rel = e.pop("_from")
+        if e["target"] in blocked:
+            continue
         if e["source"] not in G or e["target"] not in G or G.nodes[e["target"]].get("source_file") == rel:
             continue  # unknown end, or a barrel round trip back into the caller's own file
         if G.has_edge(e["source"], e["target"]):

@@ -324,18 +324,19 @@ def _has_child(n, *kinds):
 
 def _static_methods(cls, src, definitions):
     body = _field(cls, "body")
-    if body is None or _has_child(cls, "decorator"):
-        return {}
+    if _kind(cls) == "class" or body is None or _has_child(cls, "decorator"):
+        return {}, set()
+    class_name = _text(_field(cls, "name"), src)
     names, methods = set(), {}
     for member in _children(body):
         if _kind(member) in {"{", "}", ";", "comment"}:
             continue
         key = _field(member, "name") or _field(member, "property")
         if key is None or _kind(key) not in {"property_identifier", "private_property_identifier"}:
-            return {}
+            return {}, set()
         name = _text(key, src)
         if name in names:
-            return {}
+            return {}, set()
         names.add(name)
         if _kind(member) == "method_definition" and _has_child(member, "static") \
                 and not _has_child(member, "get", "set", "decorator"):
@@ -343,10 +344,36 @@ def _static_methods(cls, src, definitions):
     stack = [body]
     while methods and stack:
         node = stack.pop()
-        if _kind(node) in {"this", "super", "decorator"}:
-            return {}
+        if (_kind(node) in {"this", "super", "decorator"}
+                or (_kind(node) in _JS_IDS and _text(node, src) == class_name)):
+            return {}, set()
         stack.extend(_children(node))
-    return methods
+    return methods, names
+
+
+def _js_write_members(target, src):
+    stack = [target]
+    while stack:
+        node = stack.pop()
+        if node is None:
+            continue
+        kind = _kind(node)
+        if kind == "member_expression":
+            prop = _field(node, "property")
+            if prop is not None:
+                yield _text(prop, src)
+        elif kind == "subscript_expression":
+            index = _field(node, "index")
+            if index is not None and _kind(index) == "string":
+                if (name := _js_name(index, src)) is not None:
+                    yield name
+        elif kind in {"object_pattern", "array_pattern", "rest_pattern"}:
+            stack.extend(_children(node))
+        elif kind in {"pair_pattern", "assignment_pattern", "object_assignment_pattern"}:
+            stack.append(_field(node, "value" if kind == "pair_pattern" else "left"))
+        elif kind in {"parenthesized_expression", "as_expression", "non_null_expression",
+                      "satisfies_expression", "type_assertion"}:
+            stack.extend(_children(node))
 
 
 def _js_bindings(root, src, resolve, esm):
@@ -503,11 +530,12 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     is_js = lang in TS_LANGS
 
     def resolve_js(spec):
-        hit = resolver.resolve_ts(rel, spec) if resolver and spec else None
+        hit = resolver.resolve_ts(rel, spec, certain=True) if resolver and spec else None
         return hit if hit and EXT_LANG.get(Path(hit).suffix.lower()) in TS_LANGS else None
 
     allowed, unsafe, qualified, identifiers = set(), set(), set(), set()
-    escaped, extends = False, False
+    escaped, extends, with_statement = False, False, False
+    member_writes = set()
     if is_js:
         bindings, allowed, declared, alias, reexp, star, dependencies, esm = _js_bindings(
             root, src, resolve_js, path.suffix.lower() in {".mjs", ".mts"})
@@ -522,6 +550,12 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             continue
         nxt = container
         nonvalue = nonvalue or (is_js and k in _JS_TYPES | _JS_SPECS)
+        if is_js:
+            with_statement |= k == "with_statement"
+            if k in {"assignment_expression", "augmented_assignment_expression", "for_in_statement"}:
+                member_writes.update(_js_write_members(_field(n, "left"), src))
+            elif k == "update_expression" or (k == "unary_expression" and _has_child(n, "delete")):
+                member_writes.update(_js_write_members(_field(n, "argument"), src))
         if is_js and k in _JS_IDS:
             name = _text(n, src)
             escaped |= "\\u" in name
@@ -550,7 +584,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             source = _field(n, "source") if is_js else None
             specs = [_clean(_text(source, src))] if source is not None else _import_target(n, src)
             for spec in specs:
-                target = resolver.resolve_ts(rel, spec) if resolver and is_js else None
+                target = resolver.resolve_ts(rel, spec, certain=True) if resolver and is_js else None
                 edges.append({"source": mod, "target": f"module:{target}" if target else f"extmodule:{spec}",
                               "relation": "imports", "confidence": "EXTRACTED"})
             if not is_js:
@@ -580,7 +614,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     if not is_js:
         for caller, name, _ in calls:
             call(caller, defs.get(name))
-    elif not stack and not escaped and not _has_error(root):
+    elif not stack and not escaped and not with_statement and not _has_error(root):
         esm = (esm and path.suffix.lower() not in {".cjs", ".cts"}
                and not (identifiers & {"module", "exports", "require"}))
         definitions = {key: nid for key, nid in definitions.items() if nid not in duplicate_defs}
@@ -598,7 +632,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             elif kind == "namespace" and value:
                 namespaces[name] = value
 
-        pending, public_static, static = [], [], {}
+        pending, static_calls, static = [], [], {}
         exported = set(alias.values())
         for caller, name, member in calls:
             if caller in duplicate_defs:
@@ -612,18 +646,19 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             elif name in classes:
                 if name not in static:
                     static[name] = _static_methods(classes[name], src, definitions)
-                target = static[name].get(member)
-                if (name in exported or not esm) and target:
-                    public_static.append((caller, target))
-                else:
-                    call(caller, target)
+                methods, members = static[name]
+                if target := methods.get(member):
+                    static_calls.append((caller, target, members, name in exported or not esm))
 
         frag["xref"] = {"rel": rel, "exports": {}, "alias": alias, "locals": local_defs,
                         "declared": declared, "imported": imported, "reexp": reexp, "star": star,
                         "pending": pending, "esm": esm, "export_deps": dependencies,
-                        "extends": extends, "public_static": public_static}
-    elif extends or escaped or stack or _has_error(root):
-        frag["xref"] = {"rel": rel, "pending": [], "extends": True, "esm": False}
+                        "extends": extends, "static_calls": static_calls}
+    else:
+        frag["xref"] = {"rel": rel, "pending": [], "extends": extends or escaped or bool(stack)
+                        or _has_error(root), "esm": False}
+    if member_writes:
+        frag["member_writes"] = member_writes
 
     frag["edges"] = list({(e["source"], e["target"], e["relation"]): e for e in edges}.values())
     return frag

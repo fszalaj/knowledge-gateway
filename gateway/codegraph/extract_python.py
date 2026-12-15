@@ -19,12 +19,10 @@ _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def extract(path: Path, rel: str, resolver=None) -> dict:
+    python = resolver.python if resolver else pyimport.PythonImports((), None)
     try:
-        source = Path(path).read_text(encoding="utf-8-sig", errors="replace")
-        tree = pyimport.parse_python(source)
+        tree = python.tree(rel) if resolver else pyimport.parse_python(pyimport._read_python(path))
     except (SyntaxError, ValueError, OSError):
-        # A broken symlink, an unreadable file or a NUL byte in the source is one file's
-        # problem: skip it like a syntax error rather than failing the whole build.
         return {"nodes": [], "edges": []}
 
     nodes: list[dict] = []
@@ -135,8 +133,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             sc = scope_parent.get(sc)
         return mod
 
-    python = resolver.python if resolver else pyimport.PythonImports((), None)
     all_nodes = list(ast.walk(tree))
+    unsafe_file = tree.import_unavailable or python.uncertain_file(rel) or tree.import_lazy
     wildcard = any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
                    for n in all_nodes)
     unstable = {name for n in all_nodes if isinstance(n, (ast.Global, ast.Nonlocal))
@@ -159,7 +157,9 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         scope = scope_of(node)
         hit = next((h for h in hits if h), None)
         point = (node.end_lineno, node.end_col_offset)
-        if not hit or uncertain or wildcard or written:
+        module = python._relative(rel, node.module, node.level) if isinstance(node, ast.ImportFrom) else None
+        private = any(part.startswith("__") for dotted in (module or "", alias.name) for part in dotted.split("."))
+        if not hit or uncertain or wildcard or written or private:
             bind(scope, name)
         elif attribute:
             bind(scope, name, "bind", (hit, alias.name), point)
@@ -174,7 +174,9 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     for n in all_nodes:
         sc = scope_of(n)
         if isinstance(n, (*_FUNC, ast.ClassDef)):
-            kind = ("def" if isinstance(n, _FUNC) else "class") if n in top_level else None
+            kind = None
+            if n in top_level and not n.decorator_list:
+                kind = "def" if isinstance(n, _FUNC) else "class"
             bind(sc, n.name, kind, n.name, (n.end_lineno, n.end_col_offset))
         elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
             if id(n) in walrus:
@@ -191,7 +193,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             unstable.add(n.name)
 
     def binding(sc, name, at=None):
-        if name in unstable:
+        if unsafe_file or name is None or name.startswith("__") or name in unstable:
             return None
         root = sc
         while sc is not None:
@@ -233,7 +235,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                 seen_calls.add((caller, tgt))
                 edges.append({"source": caller, "target": tgt, "relation": "calls",
                               "confidence": "INFERRED", "confidence_score": 0.85})
-        elif isinstance(f, ast.Attribute) and kind == "ns":
+        elif isinstance(f, ast.Attribute) and kind == "ns" and not f.attr.startswith("__"):
             pending.append([caller, value, f.attr, f.attr])
     top = {nd["label"]: nd["id"] for nd in nodes
            if nd["type"] in ("function", "class") and nd["id"].split(":", 1)[0] in ("pyfunc", "pyclass")}

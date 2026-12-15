@@ -56,6 +56,25 @@ def test_neighbors_and_path(tmp_path):
     assert sp["length"] == 1
 
 
+def test_edge_attributes_survive_neighbors_and_shortest_path(tmp_path):
+    from gateway.codegraph import build_graph
+
+    (tmp_path / "run.py").write_text("import sys, h\n")
+    (tmp_path / "h.py").write_text("")
+    graph = build_graph(tmp_path)
+    edge = next(e for e in graph["links"] if e["target"] == "module:h.py")
+    assert edge["dynamic_path"] is True
+    edge.update(confidence_score=0.85, scope="example", extra=["kept"])
+    path = tmp_path / graphmod.GRAPH_DIRNAME / "example.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps(graph))
+
+    neighbors = graphmod.neighbors(tmp_path, "example", "module:h.py")
+    assert neighbors["edges"] == [edge]
+    shortest = graphmod.shortest_path(tmp_path, "example", "module:h.py", "module:run.py")
+    assert shortest["edges"] == [edge]
+
+
 def test_missing_graph_raises(tmp_path):
     (tmp_path / graphmod.GRAPH_DIRNAME).mkdir()
     with pytest.raises(FileNotFoundError, match="graph_not_found"):

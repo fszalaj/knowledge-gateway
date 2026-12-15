@@ -19,14 +19,16 @@ from __future__ import annotations
 
 import json
 import posixpath as pp
+from pathlib import Path
 
 from . import pyimport
 
 # TS/JS module-resolution extension order (extensionless + .js->.ts(x) + index files).
 _TS_EXTS = (".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json")
-_TS_INDEX_EXTS = (".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs")
+_TS_INDEX_EXTS = (".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 # an explicit .js-family specifier may point at its .ts source (TS / NodeNext)
 _JS_TO_TS = ((".js", (".ts", ".tsx")), (".jsx", (".tsx",)), (".mjs", (".mts",)), (".cjs", (".cts",)))
+_JS_EXTS = (".d.ts", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx")
 TS_LANGS = {"javascript", "typescript", "tsx"}  # langs whose specifiers we resolve
 _MAX_TSCONFIG_UP = 4  # search the root + up to N parents for a tsconfig/jsconfig
 
@@ -92,6 +94,10 @@ def _strip_jsonc(text: str) -> str:
     return "".join(out)
 
 
+def _js_stem(rel):
+    return next((rel[:-len(ext)] for ext in _JS_EXTS if rel.endswith(ext)), None)
+
+
 class ImportResolver:
     """Maps import specifiers to first-party ``module:<rel>`` nodes; built once per graph.
 
@@ -99,16 +105,24 @@ class ImportResolver:
     file that the build will actually parse (so a resolved target always has a real node).
     """
 
-    def __init__(self, root, rels, *, python_dirs=None):
+    def __init__(self, root, rels, *, python_files=None, ts_files=None):
         self._root = pp.normpath(str(root).replace("\\", "/"))
         self.rels = set(rels)
-        self.python = pyimport.PythonImports(self.rels, self._read_py, pp.basename(self._root), python_dirs)
+        self.python = pyimport.PythonImports(self.rels if python_files is None else python_files,
+                                             self._read_py, pp.basename(self._root),
+                                             root=Path(root))
+        self._ts_files = self.rels if ts_files is None else set(ts_files)
+        self._ts_stems = {}
+        for rel in self._ts_files:
+            if (stem := _js_stem(rel)) is not None:
+                self._ts_stems[stem] = self._ts_stems.get(stem, 0) + 1
         self._ts_paths, self._ts_path_base, self._ts_baseurl = self._load_tsconfig()
 
     # ---------------------------------------------------------------- Python
     def _read_py(self, rel):
-        with open(pp.join(self._root, rel), encoding="utf-8-sig", errors="replace") as fh:
-            return fh.read()
+        if self.python.linked(rel):
+            return None
+        return pyimport._read_python(pp.join(self._root, rel))
 
     def resolve_py_abs(self, dotted: str | None, importer_rel: str | None = None) -> str | None:
         hit, uncertain = self.python.absolute(dotted or "")
@@ -150,27 +164,26 @@ class ImportResolver:
             d = nd
         return {}, self._root, None
 
-    def _probe(self, cand_abs: str) -> str | None:
-        """An absolute candidate path (maybe extensionless) -> a rel in `rels`, or None."""
+    def _probe(self, cand_abs: str):
+        """Yield matching source paths in resolution order."""
         rel = pp.relpath(cand_abs, self._root)
         if rel == ".." or rel.startswith("../"):  # escapes the graphed root -> external
-            return None
+            return
         rel = "" if rel == "." else rel
         for jsext, tsexts in _JS_TO_TS:  # a .js specifier prefers its .ts source (TS resolves ./x.js -> ./x.ts)
             if rel.endswith(jsext):
                 for te in tsexts:
-                    if rel[: -len(jsext)] + te in self.rels:
-                        return rel[: -len(jsext)] + te
+                    if rel[: -len(jsext)] + te in self._ts_files:
+                        yield rel[: -len(jsext)] + te
                 break  # only one jsext can match
-        if rel in self.rels:
-            return rel
+        if rel in self._ts_files:
+            yield rel
         for e in _TS_EXTS:
-            if rel + e in self.rels:
-                return rel + e
+            if rel + e in self._ts_files:
+                yield rel + e
         for e in _TS_INDEX_EXTS:
-            if pp.join(rel, "index" + e) in self.rels:
-                return pp.join(rel, "index" + e)
-        return None
+            if pp.join(rel, "index" + e) in self._ts_files:
+                yield pp.join(rel, "index" + e)
 
     def _alias_targets(self, spec: str):
         for pat, tgts in self._ts_paths.items():
@@ -190,18 +203,24 @@ class ImportResolver:
                 for t in tgts:
                     yield pp.normpath(pp.join(self._ts_path_base, t))
 
-    def resolve_ts(self, importer_rel: str, spec: str) -> str | None:
+    def resolve_ts(self, importer_rel: str, spec: str, *, certain=False) -> str | None:
         """A JS/TS import specifier -> first-party rel, or None (external/unresolved)."""
         spec = (spec or "").strip()
         if not spec or "://" in spec or spec.startswith(("data:", "node:", "#")):
             return None
         if spec.startswith("."):  # relative to the importer
             base = pp.dirname(pp.join(self._root, importer_rel))
-            return self._probe(pp.normpath(pp.join(base, spec)))
-        for cand in self._alias_targets(spec):  # tsconfig paths alias
-            hit = self._probe(cand)
-            if hit:
+            paths = [pp.normpath(pp.join(base, spec))]
+        else:
+            paths = list(self._alias_targets(spec))
+            if self._ts_baseurl is not None:
+                paths.append(pp.normpath(pp.join(self._ts_baseurl, spec)))
+        hits = (hit for path in paths for hit in self._probe(path))
+        if not certain:
+            return next(hits, None)
+        matches = set(hits)
+        if len(matches) == 1:
+            hit = matches.pop()
+            if hit in self.rels and self._ts_stems.get(_js_stem(hit), 1) == 1:
                 return hit
-        if self._ts_baseurl is not None:  # non-relative baseUrl resolution
-            return self._probe(pp.normpath(pp.join(self._ts_baseurl, spec)))
         return None

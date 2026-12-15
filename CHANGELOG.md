@@ -22,6 +22,10 @@ Persistent installations update through their configured updater or an explicit 
   calls unresolved.
 
 ### Fixed
+- Keep all edge attributes in neighbor and shortest-path results.
+- Suppress Python and JS/TS call links when repository-wide writes can replace
+  their targets. Reject ambiguous JS/TS stems and unsafe star sources.
+- Honor Python source encodings and mark deferred or undecodable imports uncertain.
 - `list_graphs` skips JSON in `.graph/` that is not a node-link graph (for example a manifest)
   instead of failing the whole listing.
 - Cap `tree-sitter-language-pack` below 2.0 in the `graph`, `graph-all`, `all` and `dev` extras: the 2.0.0 release

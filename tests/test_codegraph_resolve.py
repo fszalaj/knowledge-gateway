@@ -193,6 +193,7 @@ def test_python_resolver_reports_only_certain_targets(tmp_path):
     _write(tmp_path / "pkg/__init__.py", "")
     _write(tmp_path / "examples/pkg/__init__.py", "")
     _write(tmp_path / "lib/__init__.py", "")
+    _write(tmp_path / "lib/h.py", "")
     resolver = ImportResolver(tmp_path, ["pkg/__init__.py", "pkg/b.py", "examples/pkg/__init__.py",
                                          "examples/pkg/b.py", "src/ns/mod.py", "lib/__init__.py", "lib/h.py"])
     assert resolver.resolve_py_abs("pkg.b") is None
@@ -311,7 +312,7 @@ def test_python_import_binding_must_stay_unique(tmp_path, binding):
 ])
 def test_python_module_attribute_write_blocks_calls(tmp_path, source):
     graph = _graph(tmp_path, {"run.py": source, "h.py": "def f(): pass\n", "alt.py": "def f(): pass\n"})
-    assert _import_edges(graph, "run.py")["module:h.py"] is False
+    assert _import_edges(graph, "run.py")["module:h.py"] is True
     assert not _calls(graph, "cross_file")
 
 
@@ -500,3 +501,135 @@ def test_python_dots_in_directory_names_do_not_create_packages(tmp_path):
 def test_js_parameter_default_does_not_bind_a_call_target(tmp_path):
     graph = _js_graph(tmp_path, {"use.mjs": "function g(f=()=>1){return f()} g(()=>2)"})
     assert _calls(graph) == {("module:use.mjs", "javascript:use.mjs:g#L1")}
+
+
+@pytest.mark.parametrize(("name", "target"), [
+    ("__main__", "__main__.py"),
+    ("__init__", "__init__/__init__.py"),
+    ("__custom__", "__custom__.py"),
+])
+def test_python_dunder_module_names_are_uncertain(tmp_path, name, target):
+    graph = _graph(tmp_path, {"run.py": f"from {name} import f\nf()\n", target: "def f(): pass\n"})
+    assert _import_edges(graph, "run.py") == {f"module:{target}": True}
+    assert not _calls(graph)
+
+
+def test_python_identifiers_are_normalized_before_taint_and_binding(tmp_path):
+    graph = _graph(tmp_path, {
+        "run.py": "import ｓｙｓ as s, alt\ns.ｍｏｄｕｌｅｓ['h'] = alt\nfrom h import f\nf()\n",
+        "use.py": "from alt import f\nｆ = None\nf()\n",
+        "h.py": "def f(): pass\n",
+        "alt.py": "def f(): pass\n",
+    })
+    assert _import_edges(graph, "run.py")["module:h.py"]
+    assert not _calls(graph)
+
+
+@pytest.mark.parametrize("line", ["# header\nlazy import h", "\nlazy from h import f", "ｌａｚｙ = 1\nimport h"])
+def test_python_lazy_tokens_taint_every_import(tmp_path, line):
+    graph = _graph(tmp_path, {"run.py": line + "\n", "h.py": "def f(): pass\n"})
+    assert _import_edges(graph, "run.py") == {"module:h.py": True}
+
+
+@pytest.mark.parametrize("source", [
+    "import h\nclass A:\n    def g(self): return h.__f()\n",
+    "from h import f as __class__\nclass A:\n    def g(self): return __class__()\n",
+    "from h import __f as f\nf()\n",
+    "import h as __h\n__h.f()\n",
+    "from __hidden import f as g\ng()\n",
+])
+def test_python_no_calls_to_or_through_private_names(tmp_path, source):
+    graph = _graph(tmp_path, {
+        "run.py": source, "h.py": "def f(): pass\ndef __f(): pass\ndef _A__f(): pass\n",
+        "__hidden.py": "def f(): pass\n",
+    })
+    assert not _calls(graph)
+
+
+def test_python_no_calls_through_a_private_relative_package(tmp_path):
+    graph = _graph(tmp_path, {
+        "__hidden/__init__.py": "",
+        "__hidden/run.py": "from .h import f\nf()\n",
+        "__hidden/h.py": "def f(): pass\n",
+    })
+    assert _import_edges(graph, "__hidden/run.py") == {"module:__hidden/h.py": False}
+    assert not _calls(graph)
+
+
+def test_python_self_import_makes_all_bindings_uncertain(tmp_path):
+    graph = _graph(tmp_path, {
+        "h.py": "def f(): pass\nimport h\nimport other\nf()\nother.g()\n",
+        "other.py": "def g(): pass\n",
+        "run.py": "from h import f\nf()\n",
+    })
+    assert _import_edges(graph, "h.py") == {"module:h.py": True, "module:other.py": True}
+    assert _import_edges(graph, "run.py") == {"module:h.py": True}
+    assert not _calls(graph)
+
+
+def test_python_decorated_definitions_are_not_callable_targets(tmp_path):
+    graph = _graph(tmp_path, {
+        "h.py": "def deco(value): return value\n@deco\ndef f(): pass\n@deco\nclass C: pass\nf()\n",
+        "run.py": "from h import f, C\nf(); C()\n",
+    })
+    assert not {target for _, target in _calls(graph)} & {"pyfunc:h.py:f", "pyclass:h.py:C"}
+
+
+@pytest.mark.parametrize("write", ["obj.f = 2", "obj.f += 2", "setattr(obj, 'f', 2)", "obj.__setattr__('f', 2)"])
+def test_python_written_members_are_blocked_across_files(tmp_path, write):
+    graph = _graph(tmp_path, {
+        "boot.py": write, "h.py": "def f(): pass\ndef g(): pass\nf(); g()\n",
+        "run.py": "from h import f, g\nf(); g()\n",
+    })
+    assert _calls(graph) == {("module:h.py", "pyfunc:h.py:g"), ("module:run.py", "pyfunc:h.py:g")}
+
+
+@pytest.mark.parametrize("sibling", ["h.mts", "h.d.ts"])
+def test_js_stem_collisions_block_explicit_imports(tmp_path, sibling):
+    graph = _js_graph(tmp_path, {
+        "h.mjs": "export function f() {}\n", sibling: "export function f() {}\n",
+        "run.mjs": "import {f} from './h.mjs'; f();",
+    })
+    assert not _calls(graph)
+
+
+def test_js_colliding_commonjs_star_source_blocks_entire_barrel(tmp_path):
+    graph = _js_graph(tmp_path, {
+        "x.mjs": "export function f() {}\nexport function g() {}\n",
+        "y.js": "exports.f = () => 2;",
+        "y.ts": "export const other = 1;",
+        "barrel.mjs": "export * from './x.mjs'; export * from './y.js'; export { g } from './x.mjs';",
+        "run.mjs": "import * as ns from './barrel.mjs'; ns.f(); ns.g();",
+    })
+    assert not _calls(graph)
+
+
+@pytest.mark.parametrize("source", [
+    "const A = class B { static f() {} static x = B.f = () => 2 }; A.f();",
+    "const A = class B { static f() {} static child = class extends B {} }; A.f();",
+    "const A = class { static f() {} }; A.f();",
+    "class A { static f() {} static g() { A.f(); } } A.f();",
+])
+def test_js_class_members_need_a_declaration_without_self_references(tmp_path, source):
+    graph = _js_graph(tmp_path, {"use.mjs": source})
+    assert not _calls(graph)
+
+
+@pytest.mark.parametrize(("path", "write"), [
+    ("use.mjs", "import {A} from './base.mjs'; A.f = () => 2;"),
+    ("use.mjs", "obj.other += 1;"),
+    ("use.py", "setattr(obj, 'other', 2)"),
+])
+def test_js_static_class_members_must_stay_unwritten_across_files(tmp_path, path, write):
+    graph = _js_graph(tmp_path, {
+        "base.mjs": "export class A { static f() {} static other() {} }\nfunction g() { A.f(); }",
+        path: write,
+    })
+    assert not _calls(graph)
+
+
+def test_js_with_statement_taints_the_file(tmp_path):
+    graph = _js_graph(tmp_path, {
+        "use.cjs": 'function f() {}\nwith ({["f"]() {}}) f();\nf();',
+    })
+    assert not _calls(graph)
