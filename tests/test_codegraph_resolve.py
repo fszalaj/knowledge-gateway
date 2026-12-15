@@ -1030,7 +1030,7 @@ def test_shared_barrel_levels_ending_in_a_cycle_stay_linear():
         nxt = f"A{i + 1}" if i + 1 < levels else "E"
         xrefs[f"B{i}"] = x(reexp={"f": [nxt, "f"]})
         xrefs[f"C{i}"] = x(reexp={"f": [nxt, "f"]})
-    # the mixed cycle of the previous review at the end: E -> * (F, X), F -> { f } from E
+    # a mixed cycle at the end: E -> * (F, X), F -> { f } from E
     xrefs["E"] = x(star=["F", "X"])
     xrefs["F"] = x(reexp={"f": ["E", "f"]})
     xrefs["X"] = x({"f": "id:X.f"})
