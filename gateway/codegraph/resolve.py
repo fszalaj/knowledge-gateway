@@ -169,10 +169,11 @@ class ImportResolver:
         return self._ops.get(importer_rel, {})
 
     def import_is_dynamic(self, importer_rel: str, fn=None, run_known: bool = False,
-                          maybe_loaded: bool = False, reused: tuple | None = None) -> bool:
+                          maybe_loaded: bool = False, reused: tuple | None = None,
+                          run_at=pyimport.END) -> bool:
         """Whether the search path of an import in `importer_rel` (inside function `fn`) depends
         on run-time order that static analysis cannot see (`pyimport.import_is_dynamic`)."""
-        return pyimport.import_is_dynamic(self._ops.get(importer_rel, {}), fn, run_known, maybe_loaded, reused)
+        return pyimport.import_is_dynamic(self._ops.get(importer_rel, {}), fn, run_known, maybe_loaded, reused, run_at)
 
     def resolve_py_abs(self, dotted: str | None, importer_rel: str | None = None,
                        pos: tuple = pyimport.END, fn=None, run_at=None, use=None) -> str | None:

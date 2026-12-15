@@ -580,6 +580,18 @@ _CPYTHON_CASES = {
         {"scripts/run.py": _LIB + "D = '/nowhere'\ndef g():\n    sys.path.insert(0, D)\n    import h\n"
                                   "D = LIB\ng()" + _SHOW.format("h")},
         ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+    "a local path copies the global at call time": (
+        {"scripts/run.py": _LIB + "D = str(Path(__file__).parent)\ndef g():\n    x = D\n"
+                                  "    sys.path.insert(0, x)\n    import h\nD = LIB\ng()"
+                           + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "scripts/h.py"),
+    "an earlier import stays checked before an uncalled setup": (
+        {"scripts/run.py": _LIB + "import h\ndef setup(p):\n    sys.path.insert(0, p)\n" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+    "an earlier import stays checked before a two-step setup": (
+        {"scripts/run.py": _LIB + "def setup(p):\n    sys.path.insert(0, p)\n"
+                                  "def twostep():\n    setup(LIB)\nimport h\ntwostep()" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
     "a class body keeps its names": (
         {"scripts/run.py": _LIB + "D = LIB\nclass C:\n    D = '/nowhere'\nsys.path.insert(0, D)\nimport h"
                            + _SHOW.format("h")},
@@ -704,6 +716,7 @@ _CPYTHON_DYNAMIC = {
     # index whose place depends on the interpreter: run time decides, the static guess is flagged
     "a function's own insert runs after the module's",
     "a global changed before the function is called",
+    "a local path copies the global at call time",
     "an insert in an uncalled function does not affect another function",
     "an unexecuted branch does not rebind",
     "negative insert lands behind the script",
@@ -735,6 +748,50 @@ def test_python_import_order_matches_cpython(tmp_path, case):
         assert first_party <= {f"module:{real}"} | {t for t in first_party if t.endswith("/__init__.py")}, (case, flags)
 
 
+@pytest.mark.parametrize(("body", "expected"), [
+    ("def f():\n    import h\ng = f\ng()\nsys.path.insert(0, LIB)\nimport h\n", "scripts/h.py"),
+    ("async def f():\n    import h\ng = f()\ng.close()\nsys.path.insert(0, LIB)\nimport h\n", "lib/h.py"),
+    ("if False:\n    class C:\n        import h\nsys.path.insert(0, LIB)\nimport h\n", "lib/h.py"),
+    ("def f():\n    return\n    import h\nf()\nsys.path.insert(0, LIB)\nimport h\n", "lib/h.py"),
+    ("from contextlib import suppress\nwith suppress(ValueError):\n    raise ValueError\n"
+     "    import h\nsys.path.insert(0, LIB)\nimport h\n", "lib/h.py"),
+])
+def test_python_possible_first_load_is_not_certain(tmp_path, body, expected):
+    import subprocess
+    import sys
+
+    for path in ("scripts/h.py", "lib/h.py"):
+        _write(tmp_path / path, "")
+    importer = "scripts/run.py"
+    _write(tmp_path / importer, _LIB + body + _SHOW.format("h"))
+    out = subprocess.check_output([sys.executable, importer], cwd=tmp_path, text=True)
+    real = Path(out.strip()).resolve().relative_to(tmp_path.resolve()).as_posix()
+    assert real == expected
+    links = [l for l in build_graph(tmp_path)["links"] if l.get("relation") == "imports"
+             and l["source"] == f"module:{importer}" and l["target"].endswith("/h.py")]
+    assert links and all(l.get("dynamic_path") or l["target"] == f"module:{real}" for l in links), links
+
+
+def test_python_insert_index_depends_on_startup_path(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+
+    _write(tmp_path / "lib/json.py", "")
+    importer = "scripts/run.py"
+    _write(tmp_path / importer, _LIB + "sys.path.insert(64, LIB)\nimport json\n" + _SHOW.format("json"))
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    short = subprocess.check_output([sys.executable, "-S", importer], cwd=tmp_path, text=True)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(str(tmp_path / f"entry{i}") for i in range(70)))
+    long = subprocess.check_output([sys.executable, "-S", importer], cwd=tmp_path, text=True)
+    local = (tmp_path / "lib/json.py").resolve()
+    assert Path(short.strip()).resolve() != local
+    assert Path(long.strip()).resolve() == local
+    links = [l for l in build_graph(tmp_path)["links"] if l.get("relation") == "imports"
+             and l["source"] == f"module:{importer}" and l["target"] in {"extmodule:json", "module:lib/json.py"}]
+    assert links and all(l.get("dynamic_path") for l in links), links
+
+
 def test_python_imports_with_run_time_paths_are_flagged(tmp_path):
     _write(tmp_path / "scripts/h.py", "")
     _write(tmp_path / "scripts/k.py", "")
@@ -747,11 +804,11 @@ def test_python_imports_with_run_time_paths_are_flagged(tmp_path):
     links = [l for l in build_graph(tmp_path)["links"] if l.get("relation") == "imports"]
     flag = {(l["source"], l["target"]): l.get("dynamic_path", False) for l in links}
     assert flag[("module:scripts/ext.py", "extmodule:absent_pkg")] is True  # may be a run-time file
-    assert flag[("module:scripts/ext.py", "extmodule:os")] is True  # a run-time path may shadow it too
+    assert flag[("module:scripts/ext.py", "extmodule:os")] is False
     assert flag[("module:scripts/ext.py", "extmodule:kit2")] is True  # `from kit2 import f` as well
     assert flag[("module:scripts/plain.py", "extmodule:absent_pkg")] is False
     assert flag[("module:scripts/run.py", "module:scripts/h.py")] is True
-    assert flag[("module:scripts/run.py", "module:scripts/k.py")] is True   # the file edits sys.path at run time
+    assert flag[("module:scripts/run.py", "module:scripts/k.py")] is False
     assert flag[("module:scripts/plain.py", "module:scripts/k.py")] is False
 
 

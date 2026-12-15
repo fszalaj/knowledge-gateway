@@ -160,6 +160,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     if resolver is not None:
         no_edits = resolver.edits_of(rel)
     path_edits = no_edits or {"calls": pyimport.first_calls(tree, pyimport._function_of(tree)), "unknown": set()}
+    runs = pyimport.always_run(tree) if path_edits.get("ops") else None
     first_call = path_edits["calls"]
 
     def when(n, sc, dotted: str) -> tuple:
@@ -177,6 +178,10 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     def own(n, sc) -> tuple:
         """(position, function, run_at) of the import node itself, for a namespace reused later."""
         return pyimport.load_point(path_edits, {}, (n.lineno, n.col_offset), function_of(sc), "")[:3]
+
+    def dynamic(n, dotted, at) -> bool:
+        return bool(resolver) and ((runs is not None and id(n) not in runs) or resolver.import_is_dynamic(
+            rel, at[1], at[3], at[4], reuse(dotted, at), at[2]))
 
     # Bindings in source order: within one scope a later binding replaces an earlier one, so a
     # call sees the last binding above it there (and nested scopes, running later, the last one).
@@ -235,7 +240,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         if isinstance(n, ast.Import):
             for a in n.names:
                 at = when(n, sc, a.name)
-                dyn = bool(resolver) and resolver.import_is_dynamic(rel, at[1], at[3], at[4], reuse(a.name, at))
+                dyn = dynamic(n, a.name, at)
                 r = resolver.resolve_py_abs(a.name, rel, *at[:3], use=own(n, sc) if at[5] else None) \
                     if resolver else None
                 _imp(f"module:{r}" if r else f"extmodule:{a.name.split('.')[0]}", dyn)
@@ -248,8 +253,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                     ev(sc, name, "local", None, n)
         elif isinstance(n, ast.ImportFrom):
             at = when(n, sc, n.module or "") if not n.level else ((n.lineno, n.col_offset), None, None, True, False, None)
-            dyn = bool(resolver) and not n.level and resolver.import_is_dynamic(
-                rel, at[1], at[3], at[4], reuse(n.module or "", at))
+            dyn = not n.level and dynamic(n, n.module or "", at)
             use = own(n, sc) if at[5] else None
             at = at[:3]
             names = [al.name for al in n.names]

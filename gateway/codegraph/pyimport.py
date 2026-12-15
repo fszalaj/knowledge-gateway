@@ -362,7 +362,8 @@ def first_calls(tree, fn_of: dict, unknown: set | None = None) -> dict:
 
     out: dict = {}
     inner: dict = {}
-    unsure: set = set(top & _generators(tree))  # its body runs at some later `next()`
+    unsure = top & _generators(tree)
+    unsure.update(id(d) for d in tree.body if isinstance(d, ast.AsyncFunctionDef))
     for n in ast.walk(tree):
         if not (isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in by_name):
             continue
@@ -458,9 +459,10 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
         module_until = pos if fn is None else calls.get(fn, END)
         env: dict = {}
         unsure: set = set()
-        for apos, name, value, afn, conditional in assigns:
-            if not ((afn is None and apos < module_until) or (afn is not None and afn == fn and apos < pos)):
-                continue
+        visible = [a for a in assigns if a[3] is None and a[0] < module_until]
+        if fn is not None:
+            visible.extend(a for a in assigns if a[3] == fn and a[0] < pos)
+        for _, name, value, _, conditional in visible:
             try:
                 got = _path_values(value, rel, env, files, dirs, complete)
             except RecursionError:
@@ -479,14 +481,16 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
         return env, unsure | rebound
 
     parent = parent_of
-    ops, dynamic = [], _other_path_change(tree, names, parent)
+    ops, uncertain = [], []
+    opaque = _other_path_change(tree, names, parent)
     for c in ast.walk(tree):
         if not _is_path_edit(c, names):
             continue
         pos, fn = (c.lineno, c.col_offset), fn_of.get(id(c))
+        dynamic = False
         if c.func.attr == "insert":
             if len(c.args) != 2:
-                dynamic = True
+                uncertain.append((pos, fn))
                 continue
             i = c.args[0]
             if isinstance(i, ast.UnaryOp) and isinstance(i.op, ast.USub) \
@@ -495,7 +499,7 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
             elif isinstance(i, ast.Constant) and isinstance(i.value, int):
                 index = i.value
             else:
-                dynamic = True
+                uncertain.append((pos, fn))
                 continue
             if index not in _STATIC_INDEX:
                 dynamic = True  # its place depends on how many entries this interpreter starts with
@@ -525,16 +529,19 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
             vals = [_OUTSIDE]  # a literal path outside the repository: known, holds no tracked file
         if len(vals) != 1 or fn is not None or id(stmt) not in body_stmt or id(c) in in_class:
             dynamic = True
+        if dynamic:
+            uncertain.append((pos, fn))
         if vals:
             ops.append((pos, c.func.attr, index, vals, fn))
-    return {"ops": sorted(ops, key=lambda o: o[0]), "dynamic": dynamic, "defs": defs, "calls": calls,
-            "unknown": unknown}
+    return {"ops": sorted(ops, key=lambda o: o[0]), "dynamic": opaque or bool(uncertain), "opaque": opaque,
+            "uncertain": uncertain, "defs": defs, "calls": calls, "unknown": unknown}
 
 
 _ZIP, _STD, _DYNLOAD, _SITE = "<zip>", "<stdlib>", "<lib-dynload>", "<site-packages>"
 
 
-def search_order(edits: dict, pos, fn, here: str, in_package: bool, run_at=None) -> list[tuple]:
+def search_order(edits: dict, pos, fn, here: str, in_package: bool, run_at=None,
+                 *, possible_index: bool = False) -> list[tuple]:
     """The entries an import at `pos` searches, as (directory, ahead_of_stdlib) pairs.
 
     The path starts as a script's does: its own directory, the standard library (zip, lib,
@@ -544,7 +551,8 @@ def search_order(edits: dict, pos, fn, here: str, in_package: bool, run_at=None)
     earlier statement on the same line included). An import inside function `fn` runs after the
     module has loaded (or, given `run_at`, when module code first calls it): it sees the
     module-level edits before then and the edits above it in the same function; edits in other
-    functions are not assumed to have run."""
+    functions are not assumed to have run. With `possible_index`, also allow a directory
+    inserted at a variable index to shadow the standard library."""
     if run_at is None:
         run_at = pos if fn is None else END
     path: list = [_SCRIPT, _ZIP, _STD, _DYNLOAD, _SITE]
@@ -552,12 +560,15 @@ def search_order(edits: dict, pos, fn, here: str, in_package: bool, run_at=None)
     ran = [o for o in ops if o[4] is None and o[0] < run_at]  # module code runs first
     if fn is not None:
         ran += [o for o in ops if o[4] == fn and o[0] < pos]
+    possible = set()
     for opos, kind, index, dirs, ofn in ran:
         for d in dirs:
             if kind == "append":
                 path.append(d)
             else:
                 path.insert(index, d)  # list.insert clamps and counts negatives from the end
+                if possible_index and index not in _STATIC_INDEX:
+                    possible.add(d)
     std = path.index(_STD)
     out = []
     for i, d in enumerate(path):
@@ -565,7 +576,7 @@ def search_order(edits: dict, pos, fn, here: str, in_package: bool, run_at=None)
             if not in_package:
                 out.append((here, i < std))
         elif d not in (_ZIP, _STD, _DYNLOAD, _SITE):
-            out.append((d, i < std))
+            out.append((d, i < std or d in possible))
     return out + [("", False), ("src", False)]
 
 
@@ -692,7 +703,8 @@ def load_point(edits: dict, loads: dict, pos, fn, dotted: str) -> tuple:
         elif f == fn:
             t = (run_at if fn is not None else p) if p < pos else None
         elif f in unknown:
-            t, cond = (0, 0), True  # may have run at any time
+            born = edits["defs"][f]
+            t, cond = (born if born < run_at else None), True
         else:
             t = first.get(f)
             t = t if t is not None and t < run_at else None
@@ -706,20 +718,29 @@ def load_point(edits: dict, loads: dict, pos, fn, dotted: str) -> tuple:
     if best is None:
         return (pos, fn, run_at, known, unsure, None)
     (t, _), p, f = best
+    unsure = unsure or (fn in unknown and edits["defs"][fn] < t)
     return (p, f, first.get(f, END) if f is not None else p, f is None or f in first, unsure,
             (t, run_at if fn is not None else pos))
 
 
 def import_is_dynamic(edits: dict, fn, run_known: bool = False, maybe_loaded: bool = False,
-                      reused: tuple | None = None) -> bool:
+                      reused: tuple | None = None, run_at=END) -> bool:
     """Whether static analysis cannot be sure of the search path for an import in `fn`: the file
     edits sys.path in a way that cannot be placed, `fn` (whose first call is not known) is
     defined before a module-level edit, so it may run before or after it, or (`maybe_loaded`) an
     import that may not run would load the name earlier while the file edits sys.path, or
     (`reused`, the (load, use) times of a module loaded earlier) the path changed in between, which
     a namespace package's search path follows."""
-    if edits.get("dynamic") or (maybe_loaded and edits.get("ops")):
+    if edits.get("opaque") or (maybe_loaded and edits.get("ops")):
         return True
+    until = reused[1] if reused is not None else run_at
+    for pos, owner in edits.get("uncertain", ()):
+        if fn is not None:
+            return True
+        if owner is not None:
+            pos = edits["calls"].get(owner, edits["defs"][owner])
+        if pos < until:
+            return True
     if reused is not None and any(o[4] is None and reused[0] < o[0] < reused[1] for o in edits.get("ops", [])):
         return True
     if fn is None or run_known:
