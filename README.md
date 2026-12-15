@@ -193,64 +193,28 @@ through an import (`f()` after `import { f } from './x'`, `ns.f()`, a JSX elemen
 Python `from x import f` or `import x as m; m.f()`) is linked to the definition the imported
 file defines or re-exports (barrels with `export { a } from` and `export * from` are followed).
 Those edges carry `scope: cross_file`; calls through objects, dependency injection, dynamic
-imports or string-keyed registries are not linked. Python imports are resolved the way CPython would load them for
-the importing file, decided statically:
+imports or string-keyed registries are not linked.
 
-- the search path starts as a script's (its own directory, the standard library, site-packages)
-  and takes the file's `sys.path.insert`/`append` edits with list semantics, so `insert(1)` lands
-  ahead of the standard library while `insert(-1)`, a large index and `append` land behind it;
-  path expressions (`Path(__file__)`, `.parent`, `os.path`, assigned names, the last assignment
-  winning) are evaluated, and `a if p.is_file() else b` is decided on the files on disk (an
-  undecided one with an unknown arm is unknown);
-- a module-level import sees the module-level edits above it; an import in a function sees the
-  edits made before module code first calls that function (or all of them) plus the edits above
-  it in the same function;
-- a top-level name already imported earlier is the cached module, also for its submodules
-  (`sys.modules`); an import under `if`, a loop or `except` may not have run, so it is not that
-  first load; a regular package beats a same-named module, also for relative imports, and the
-  rest of a dotted name is searched only inside the package found; directories without
-  `__init__.py` form one namespace package across every search location and count only when no
-  location holds a regular package or module, at each level; `from pkg import name` is the
-  package's own attribute when its `__init__.py` binds `name` (and does not `del` it again);
-- the repository root and `src/` come last, for code run as a module or through a test runner.
+Python import lookup uses the script directory or package root, with the repository root and
+src layout as fallbacks. Regular packages take priority over namespace portions and same-named
+modules. A package attribute can come from its initializer, a relative re-export, or an earlier
+submodule load on the straight path.
 
-Run-time order is not executed, so this is a static model of CPython, not a guarantee. An import
-whose search path depends on run-time order (a file that edits `sys.path` conditionally, in a loop,
-in a function, with an unknown path or from a conditionally assigned name, or an import in a
-function defined before a module-level edit and not called from module code, or an import whose
-first load may come from an import that does not always run) is resolved best
-effort and its edge carries `dynamic_path: true`, whatever the target (a path known only at run
-time may hold an external or standard-library name too). A file is also dynamic when it changes
-`sys.path` in any other way (assignment, slicing, `del`, `extend`, an alias of `sys.path`, `from sys
-import path`, passing it to other code, `site.addsitedir`), inserts at an index whose place
-depends on the interpreter's start-up path (any index other than 0 or 1), makes a path edit that
-is not a statement of its own or adds an entry of unknown type (a `Path` object is not a usable entry
-and is skipped), or builds a path from a name rebound by `+=`, unpacking, `for`, `with`, `match`,
-an import or `global`. A module first imported by a statement that may not run, or reused after a
-path edit made between its first load and the import, makes that import dynamic. Plain reads (`in`, `len`,
-`print`, `sys.path[0]`, iteration) change nothing. Built-in modules and those Python loads before
-the script (`os`, `io`, `stat`, `site`, `zipimport`, `importlib`, ...) are never local files; a
-path that climbs above the repository root resolves to nothing local. A top-level function first
-called through another one runs when that one first does. Names follow source order within a scope (a call
-sees the binding above it; a nested function sees the module's binding when module code first calls
-it, or the module's last unconditional one; `g = f` aliases are followed; a `def`, `class` or
-assignment binds once its value is evaluated, so its own decorators, defaults and right-hand side
-see the earlier binding; a name bound only in some branches of a package's `__init__.py` makes
-`from pkg import name` uncertain).
+After a reference to sys.path or another path input, only a single first-party candidate for
+a non-standard-library name gives a certain target. References to sys.modules, importlib or
+the import builtin remove that exception. Deferred and lazy imports, competing namespace
+layouts, and package attribute or path mutations can also make an import uncertain. The graph
+marks uncertain imports with dynamic_path. Calls require an unambiguous binding and a certain
+import, and unreachable code produces no call edges.
 
-TS/JS precision: an exported name that is not a function (`const f = 1; export { f }`,
-`export { a as f }`, `export default 1` re-exported as `f`) is a value, so it is ambiguous against a
-function of the same name through `export *`; `this.f()` reaches a method of the enclosing class and
-`Class.f()` that class's own method, never a top-level `f`; other member calls (`JSON.parse()`,
-`x.sort()`) reach only class methods of the file; a variable written more than once (or declared
-with a value and then reassigned) names no function. An exhausted cycle budget gives an unknown
-answer, never an edge. An answer is an export binding (module and local), so
-`export default f` and `export { f }` are two bindings; a package's re-export or `export *`
-keeps a name unresolved; `this` follows the nearest non-arrow function and static and instance
-methods are told apart; member calls on objects the file cannot see give no edge.
+TS/JS calls require a single stable binding. A second declaration or write, a method
+reference that can change receivers, an override, or an overlapping or unknown star export
+can leave a call unresolved. A call result has its own value, including a wrapper around a
+function. Export identities stay distinct when a default expression and a named export happen
+to refer to the same function.
 
 Not linked: calls through objects and instances (`obj.method()`, `this.x.f()` across files),
-dependency injection, callbacks passed as arguments, wrappers other than React `forwardRef`/`memo`,
+dependency injection, callbacks passed as arguments, function wrappers,
 string-keyed registries and dynamic `import()`, Python names re-exported by `from .x import *`,
 and Python rebinding through `global` or a `def` replaced by a later import in an exporting
 module. Barrel lookups are computed once per (file, name)

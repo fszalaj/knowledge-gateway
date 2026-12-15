@@ -117,12 +117,13 @@ class _ExportIndex:
             return ("one", tuple(x["reexp"][name]))
         if name in x.get("declared", ()):  # exported here, but not a function
             return ("done", _VALUE)
-        if name == "default" or not x["star"]:
+        if name == "default":
             return ("done", _NOT_FOUND)
-        # through `export *`: breadth-first over the star graph (each file once) to the files
-        # that provide the name explicitly
         if x.get("star_ext"):
-            return ("done", _AMBIGUOUS)  # `export * from` a package: it may provide the name too
+            return ("done", _AMBIGUOUS)
+        if not x["star"]:
+            return ("done", _NOT_FOUND)
+        # Visit each star provider once.
         providers, seen, queue = [], {rel}, deque(x["star"])
         while queue:
             t = queue.popleft()

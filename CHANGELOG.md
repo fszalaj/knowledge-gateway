@@ -27,21 +27,9 @@ Persistent installations update through their configured updater or an explicit 
 - Python calls made inside methods and at module level are attributed to that method or module.
 
 ### Fixed
-- Python imports are resolved the way CPython would load them for the importing file
-  (`gateway/codegraph/pyimport.py`, rules in the README): `sys.path` edits apply with list semantics
-  against a modelled standard library position, by scope and run order (a function first called from
-  module code sees only the edits above that call), path tests such as `is_file()` are decided on the
-  files on disk, already imported top-level names are reused with their submodules, a package beats a
-  same-named module (also for relative imports), a name its `__init__.py` binds (and does not `del`)
-  is not a submodule, namespace directories merge across search locations level by level with a
-  regular package or module in any location winning, an import that may not run (under `if`, a loop
-  or `except`) is not the first load, and an undecided `a if c else b` with an unknown arm is unknown.
-  Imports whose search path depends on run-time order carry `dynamic_path: true`, whatever the
-  target; any other change of `sys.path` (slicing, `extend`, `del`, aliases, `site.addsitedir`),
-  a layout-dependent insert index or a rebound path name makes the file dynamic. Built-in and
-  preloaded modules are never local files; functions called through other functions run at that
-  call. Sources with a UTF-8
-  byte order mark parse.
+- Python import certainty follows source references to the search path and module cache.
+  A unique first-party candidate can resolve after a path reference. Lazy and deferred
+  imports, package mutations and competing module layouts are marked as uncertain.
 - Python: an `except E as f` name shadows other bindings of `f` inside its handler, and calls in
   annotations of a module with `from __future__ import annotations` are not edges.
 - TS/JS: a function given as a parameter default (`f = () => 1`, also inside destructuring) is the
@@ -56,42 +44,11 @@ Persistent installations update through their configured updater or an explicit 
   components (linear outside cycles); an exported value that is not a function (`export const f = 1`,
   `export * as f`) is ambiguous against a function of the same name through `export *`;
   `export default function f` does not export `f`; `export const g = function f() {}` exports `g`.
-- TS/JS: `forwardRef`/`memo` components bind their variable; `f = () => ...` to a declared variable
-  binds it; `Class.staticMethod()` reaches that class's own method; the damaged-tree
-  fallback ignores reserved words.
-- TS/JS: `this.f()` reaches only a method of the enclosing class and other member calls only class
-  methods, never a top-level function of the same name; a variable written more than once names no
-  function; exported values through export lists, aliases and `export default <value>` are values,
-  ambiguous against a function under `export *`; a barrel cycle whose search budget runs out is
-  unknown (no edge) instead of not found. Answers carry the export binding, so `export default f`
-  and `export { f }` are two bindings (ambiguous together under `export *`); a re-export from a
-  package and an `export *` from a package keep a name from resolving to a repository function;
-  `export let f` written again, a destructuring write and a type-only export bind no function;
-  `export default () => ...` is a def named `default`; `this` follows the nearest non-arrow
-  function, static and instance methods are told apart; `(f)()` and `(a ?? b)()` keep the
-  by-name match; member calls on objects the file cannot see (`JSON.parse()`, `this.x.f()`) give
-  no edge. The cycle budget is per strongly connected component, so answers never depend on
-  file or query order; barrel plans are expanded once per key (no quadratic `export *` fan-in).
-- Python: a class body runs where it stands (its calls see the bindings above it) and only when
-  its class statement surely runs; a `Path` object on `sys.path` keeps its list place; a
-  namespace package reused after a path edit searches the current path; a package name bound only
-  in some branches or by a loop gives both the attribute and the submodule edge, flagged; a bare
-  annotation binds nothing; repeated `D = D` assignments are worked out once.
-  Statements after `return` or `raise`, and in a `with` after its first statement, may not run; a
-  generator's body runs at `next()`, not at the call; a walrus, `with ... as`, `match` capture or
-  `except ... as` in a package's `__init__.py` binds (or may bind) its name; a regular package or
-  module loaded earlier keeps its directory, so only a reused namespace package is flagged.
-- Python: insert indexes other than 0 and 1, path edits inside expressions, entries of unknown type,
-  names rebound by `match` or an import, possible first loads and modules reused after a later path
-  edit make imports dynamic; `Path` entries are skipped; paths above the repository root resolve to
-  nothing local; `zipimport`, `importlib` and frozen modules are never local; a binding takes effect
-  after its value is evaluated; branch-only names in a package `__init__.py` are uncertain.
-- Python: bindings follow source order within a scope, aliases `g = f` are followed, a nested function
-  sees the module binding in force when module code first calls it, the first load of a module in a
-  function that module code called earlier is the cached one, module-level `sys.path` edits run before
-  a function's own, a global changed before the call is the one used, class bodies keep their names,
-  an `except ... as f` name shadows inside lambdas and comprehensions of the handler too, local
-  variable annotations are not calls, and `f: object` alone in `__init__.py` binds no attribute.
+- TS/JS calls omit bindings with repeated declarations, writes, escaped method references
+  or subclass overrides. Star exports account for CommonJS and escaped identifier names.
+  A function wrapper's result is independent of its arguments.
+- Python calls omit uncertain imports and names rebound in module scope. Calls after a
+  return or inside an unreachable branch are omitted.
 - `list_graphs` skips JSON in `.graph/` that is not a node-link graph (for example a manifest)
   instead of failing the whole listing.
 - Cap `tree-sitter-language-pack` below 2.0 in the `graph`, `graph-all`, `all` and `dev` extras: the 2.0.0 release
