@@ -29,15 +29,17 @@ def _path_values(node, rel: str, env: dict, files: set = frozenset(), dirs: set 
     """Repo-relative paths a simple path expression evaluates to (empty when unknown):
     ``__file__``, ``Path(...)``, ``.resolve()``/``.absolute()``, ``.parent``, ``.parents[N]``,
     ``/ 'literal'``, ``str()``/``os.fspath()``, ``os.path.dirname/join/abspath/realpath``,
-    assigned names and ``a if c else b`` (one arm when `c` tests a known path, else both). Values
+    assigned names and ``a if c else b`` (one arm when `c` tests a known path, else both, unknown
+    when either is). Values
     leaving the repository are dropped."""
     def ev(n) -> set:
         if isinstance(n, ast.Name):
             return {rel} if n.id == "__file__" else set(env.get(n.id, ()))
         if isinstance(n, ast.IfExp):
             decided = _exists_test(n.test, rel, env, files, dirs, complete)
-            if decided is None:
-                return ev(n.body) | ev(n.orelse)
+            if decided is None:  # both arms may run: unknown when either one is
+                body, orelse = ev(n.body), ev(n.orelse)
+                return body | orelse if body and orelse else set()
             return ev(n.body) if decided else ev(n.orelse)
         if isinstance(n, ast.Attribute):
             return {pp.dirname(v) for v in ev(n.value)} if n.attr == "parent" else set()
@@ -300,11 +302,12 @@ def search_order(edits: dict, pos, fn, here: str, in_package: bool, run_at=None)
     return out + [("", False), ("src", False)]
 
 
-def import_is_dynamic(edits: dict, fn, run_known: bool = False) -> bool:
+def import_is_dynamic(edits: dict, fn, run_known: bool = False, maybe_loaded: bool = False) -> bool:
     """Whether static analysis cannot be sure of the search path for an import in `fn`: the file
-    edits sys.path in a way that cannot be placed, or `fn` (whose first call is not known) is
-    defined before a module-level edit, so it may run before or after it."""
-    if edits.get("dynamic"):
+    edits sys.path in a way that cannot be placed, `fn` (whose first call is not known) is
+    defined before a module-level edit, so it may run before or after it, or (`maybe_loaded`) an
+    import that may not run would load the name earlier while the file edits sys.path."""
+    if edits.get("dynamic") or (maybe_loaded and edits.get("ops")):
         return True
     if fn is None or run_known:
         return False
@@ -323,32 +326,22 @@ def find_module(dotted: str, order, files: set, dirs: set) -> str | None:
     def j(*a):
         return pp.join(*[x for x in a if x]) if any(a) else ""
 
-    def descend(base: str, rest: list) -> str | None:
-        for i, p in enumerate(rest):
-            nxt = j(base, p)
-            if f"{nxt}/__init__.py" in files:
-                base = nxt
-            elif i == len(rest) - 1 and f"{nxt}.py" in files:
-                return f"{nxt}.py"
-            elif nxt in dirs:
-                base = nxt  # namespace sub-package
-            else:
-                return None
-        return f"{base}/__init__.py" if f"{base}/__init__.py" in files else None
+    def find(portions: list, rest: list) -> str | None:
+        """CPython's PathFinder over `portions` (a package's __path__): the first portion holding
+        a regular package or module wins; directories without __init__.py only count, together
+        as one namespace package, when no portion does."""
+        name, spaces = rest[0], []
+        for d in portions:
+            base = j(d, name)
+            if f"{base}/__init__.py" in files:
+                return f"{base}/__init__.py" if len(rest) == 1 else find([base], rest[1:])
+            if f"{base}.py" in files:
+                return f"{base}.py" if len(rest) == 1 else None
+            if base in dirs:
+                spaces.append(base)
+        return find(spaces, rest[1:]) if spaces and len(rest) > 1 else None
 
-    for d in entries:
-        base = j(d, parts[0])
-        if f"{base}/__init__.py" in files:
-            return descend(base, parts[1:])
-        if f"{base}.py" in files:
-            return f"{base}.py" if len(parts) == 1 else None
-    for d in entries:  # namespace packages: only when no entry holds a regular one
-        base = j(d, parts[0])
-        if base in dirs and len(parts) > 1:
-            hit = descend(base, parts[1:])
-            if hit:
-                return hit
-    return None
+    return find(entries, parts)
 
 
 def all_dirs(files) -> set:

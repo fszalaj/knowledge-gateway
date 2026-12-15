@@ -32,7 +32,10 @@ Persistent installations update through their configured updater or an explicit 
   against a modelled standard library position, by scope and run order (a function first called from
   module code sees only the edits above that call), path tests such as `is_file()` are decided on the
   files on disk, already imported top-level names are reused with their submodules, a package beats a
-  same-named module (also for relative imports) and a name its `__init__.py` binds is not a submodule.
+  same-named module (also for relative imports), a name its `__init__.py` binds (and does not `del`)
+  is not a submodule, namespace directories merge across search locations level by level with a
+  regular package or module in any location winning, an import that may not run (under `if`, a loop
+  or `except`) is not the first load, and an undecided `a if c else b` with an unknown arm is unknown.
   Imports whose search path depends on run-time order carry `dynamic_path: true`. Sources with a UTF-8
   byte order mark parse.
 - Python: an `except E as f` name shadows other bindings of `f` inside its handler, and calls in

@@ -164,10 +164,11 @@ class ImportResolver:
             self._disk = (files, pyimport.all_dirs(files))
         return self._disk
 
-    def import_is_dynamic(self, importer_rel: str, fn=None, run_known: bool = False) -> bool:
+    def import_is_dynamic(self, importer_rel: str, fn=None, run_known: bool = False,
+                          maybe_loaded: bool = False) -> bool:
         """Whether the search path of an import in `importer_rel` (inside function `fn`) depends
         on run-time order that static analysis cannot see (`pyimport.import_is_dynamic`)."""
-        return pyimport.import_is_dynamic(self._ops.get(importer_rel, {}), fn, run_known)
+        return pyimport.import_is_dynamic(self._ops.get(importer_rel, {}), fn, run_known, maybe_loaded)
 
     def resolve_py_abs(self, dotted: str | None, importer_rel: str | None = None,
                        pos: tuple = pyimport.END, fn=None, run_at=None) -> str | None:
@@ -233,6 +234,14 @@ class ImportResolver:
                         todo.extend(t.elts)
                     elif isinstance(t, ast.Starred):
                         todo.append(t.value)
+            elif isinstance(st, ast.Delete):  # `del f` unbinds it again
+                todo = list(st.targets)
+                while todo:
+                    t = todo.pop()
+                    if isinstance(t, ast.Name):
+                        names.discard(t.id)
+                    elif isinstance(t, (ast.Tuple, ast.List)):
+                        todo.extend(t.elts)
             elif isinstance(st, ast.Import):
                 names.update(a.asname or a.name.split(".")[0] for a in st.names)
             elif isinstance(st, ast.ImportFrom):

@@ -148,28 +148,43 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     # sys.modules: once a top-level package or module is loaded, a later import of it or of
     # anything below it gets that same one back (submodules are searched in its directory),
     # whatever sys.path says by then. So an import resolves where its top-level name first loaded.
+    # An import under `if`, a loop, `match` or an `except` body may not run: it is a possible load.
+    runs: set[int] = set()  # statements that run whenever their scope runs
+    stack = [tree]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, (ast.Module, *_FUNC, ast.ClassDef)):
+            runs.update(id(st) for st in x.body)
+            stack.extend(x.body)
+            continue
+        if isinstance(x, (ast.Try, getattr(ast, "TryStar", ast.Try), ast.With, ast.AsyncWith)) and id(x) in runs:
+            runs.update(id(st) for st in x.body + getattr(x, "finalbody", []))
+        stack.extend(c for c in ast.iter_child_nodes(x) if isinstance(c, ast.stmt))
     loads: dict[str, list] = {}
     for n in ast.walk(tree):
         if isinstance(n, (ast.Import, ast.ImportFrom)) and not getattr(n, "level", 0):
             for name in ([a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or ""]):
                 if name:
                     loads.setdefault(name.split(".")[0], []).append(
-                        ((n.lineno, n.col_offset), function_of(scope_of(n))))
+                        ((n.lineno, n.col_offset), function_of(scope_of(n)), id(n) not in runs))
 
     # A top-level function first called from module code runs at that call: its imports see
     # only the module's sys.path edits above it. Otherwise it is assumed to run after loading.
     first_call = pyimport.first_calls(tree, pyimport._function_of(tree))
 
     def when(n, sc, dotted: str) -> tuple:
-        """(position, function, run_at, run known) the search for `dotted` happens at, for
-        `pyimport.search_order`. sys.modules: the first load of the top-level name that ran
+        """(position, function, run_at, run known, unsure) the search for `dotted` happens at,
+        for `pyimport.search_order`. sys.modules: the first load of the top-level name that ran
         earlier wins (module code before this point, a function module code called before it,
-        or an earlier import in the same function), and its submodules come from there."""
+        or an earlier import in the same function), and its submodules come from there. `unsure`:
+        an import that may not have run (under `if`, a loop or `except`) would load it earlier."""
         pos, fn = (n.lineno, n.col_offset), function_of(sc)
         known = fn is None or fn in first_call
         run_at = (first_call.get(fn, pyimport.END) if fn is not None else pos)
-        best = None
-        for p, f in loads.get(dotted.split(".")[0], ()):
+        best, maybe = None, None
+        for p, f, cond in loads.get(dotted.split(".")[0], ()):
+            if p == pos and f == fn:
+                continue  # this import itself
             if f is None:
                 t = p if p < run_at else None
             elif f == fn:
@@ -177,12 +192,18 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
             else:
                 t = first_call.get(f)
                 t = t if t is not None and t < run_at else None
-            if t is not None and (best is None or (t, p) < best[0]):
+            if t is None:
+                continue
+            if cond:
+                maybe = (t, p) if maybe is None else min(maybe, (t, p))
+            elif best is None or (t, p) < best[0]:
                 best = ((t, p), p, f)
+        unsure = maybe is not None and (best is None or maybe < best[0])
         if best is None:
-            return (pos, fn, run_at, known)
+            return (pos, fn, run_at, known, unsure)
         _, p, f = best
-        return (p, f, first_call.get(f, pyimport.END) if f is not None else p, f is None or f in first_call)
+        return (p, f, first_call.get(f, pyimport.END) if f is not None else p, f is None or f in first_call,
+                unsure)
 
     # Bindings in source order: within one scope a later binding replaces an earlier one, so a
     # call sees the last binding above it there (and nested scopes, running later, the last one).
@@ -229,7 +250,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
         if isinstance(n, ast.Import):
             for a in n.names:
                 at = when(n, sc, a.name)
-                dyn = bool(resolver) and resolver.import_is_dynamic(rel, at[1], at[3])
+                dyn = bool(resolver) and resolver.import_is_dynamic(rel, at[1], at[3], at[4])
                 r = resolver.resolve_py_abs(a.name, rel, *at[:3]) if resolver else None
                 _imp(f"module:{r}" if r else f"extmodule:{a.name.split('.')[0]}", dyn)
                 name = a.asname or a.name.split(".")[0]
@@ -240,8 +261,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                     local.setdefault(sc, set()).add(name)
                     ev(sc, name, "local", None, n)
         elif isinstance(n, ast.ImportFrom):
-            at = when(n, sc, n.module or "") if not n.level else ((n.lineno, n.col_offset), None, None, True)
-            dyn = bool(resolver) and not n.level and resolver.import_is_dynamic(rel, at[1], at[3])
+            at = when(n, sc, n.module or "") if not n.level else ((n.lineno, n.col_offset), None, None, True, False)
+            dyn = bool(resolver) and not n.level and resolver.import_is_dynamic(rel, at[1], at[3], at[4])
             at = at[:3]
             names = [al.name for al in n.names]
             resolved = (resolver.resolve_py_from(rel, n.module, n.level or 0, names, *at)

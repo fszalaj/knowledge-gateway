@@ -200,20 +200,25 @@ the importing file, decided statically:
   and takes the file's `sys.path.insert`/`append` edits with list semantics, so `insert(1)` lands
   ahead of the standard library while `insert(-1)`, a large index and `append` land behind it;
   path expressions (`Path(__file__)`, `.parent`, `os.path`, assigned names, the last assignment
-  winning) are evaluated, and `a if p.is_file() else b` is decided on the files on disk;
+  winning) are evaluated, and `a if p.is_file() else b` is decided on the files on disk (an
+  undecided one with an unknown arm is unknown);
 - a module-level import sees the module-level edits above it; an import in a function sees the
   edits made before module code first calls that function (or all of them) plus the edits above
   it in the same function;
 - a top-level name already imported earlier is the cached module, also for its submodules
-  (`sys.modules`); a regular package beats a same-named module, also for relative imports, and the
-  rest of a dotted name is searched only inside the package found; `from pkg import name` is the
-  package's own attribute when its `__init__.py` binds `name`;
+  (`sys.modules`); an import under `if`, a loop or `except` may not have run, so it is not that
+  first load; a regular package beats a same-named module, also for relative imports, and the
+  rest of a dotted name is searched only inside the package found; directories without
+  `__init__.py` form one namespace package across every search location and count only when no
+  location holds a regular package or module, at each level; `from pkg import name` is the
+  package's own attribute when its `__init__.py` binds `name` (and does not `del` it again);
 - the repository root and `src/` come last, for code run as a module or through a test runner.
 
 Run-time order is not executed, so this is a static model of CPython, not a guarantee. An import
 whose search path depends on run-time order (a file that edits `sys.path` conditionally, in a loop,
 in a function, with an unknown path or from a conditionally assigned name, or an import in a
-function defined before a module-level edit and not called from module code) is resolved best
+function defined before a module-level edit and not called from module code, or an import whose
+first load may come from an import that does not always run) is resolved best
 effort and its edge carries `dynamic_path: true`. Names follow source order within a scope (a call
 sees the binding above it; a nested function sees the module's binding when module code first calls
 it, or the module's last unconditional one; `g = f` aliases are followed).

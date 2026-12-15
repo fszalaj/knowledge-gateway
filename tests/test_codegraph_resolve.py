@@ -598,6 +598,23 @@ _CPYTHON_CASES = {
         {"app/__init__.py": "sub = 1\n", "app/sub.py": "",
          "app/run.py": "import sys\nfrom . import sub\nprint(sys.modules['app'].__file__)\n"},
         ["-c", "import app.run"], "app/run.py", None, "app/sub.py"),
+    "a deleted package name is the submodule again": (
+        {"app/__init__.py": "sub = 1\ndel sub\n", "app/sub.py": "",
+         "app/run.py": "import sys\nfrom . import sub" + _SHOW.format("app.sub")},
+        ["-c", "import app.run"], "app/run.py", "app.sub", "app/none.py"),
+    "a regular subpackage in a later portion wins over an earlier namespace one": (
+        {"scripts/run.py": _LIB + "sys.path.insert(0, LIB)\nimport ns.sub.m" + _SHOW.format("ns.sub.m"),
+         "lib/ns/sub/m.py": "", "scripts/ns/sub/__init__.py": "", "scripts/ns/sub/m.py": ""},
+        ["scripts/run.py"], "scripts/run.py", "ns.sub.m", "lib/ns/sub/m.py"),
+    "a conditional expression with one unknown arm is not the known arm": (
+        {"scripts/run.py": _LIB + "import os\nD = LIB if len(sys.argv) > 5 else os.getcwd()\n"
+                                  "sys.path.insert(0, D)\nimport h" + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+    "an import that does not run does not load the module": (
+        {"scripts/run.py": _LIB + "if False:\n    import pk\nsys.path.insert(0, LIB)\nimport pk.sub" + _SHOW.format("pk.sub"),
+         "scripts/pk/__init__.py": "", "scripts/pk/sub.py": "f = 1\n",
+         "lib/pk/__init__.py": "", "lib/pk/sub.py": "f = 1\n"},
+        ["scripts/run.py"], "scripts/run.py", "pk.sub", "scripts/pk/sub.py"),
 }
 
 
@@ -632,6 +649,17 @@ def test_python_imports_with_run_time_paths_are_flagged(tmp_path):
     assert flag[("module:scripts/run.py", "module:scripts/h.py")] is True
     assert flag[("module:scripts/run.py", "module:scripts/k.py")] is True   # the file edits sys.path at run time
     assert flag[("module:scripts/plain.py", "module:scripts/k.py")] is False
+
+
+def test_python_possible_loads_and_unknown_arms_are_flagged(tmp_path):
+    _write(tmp_path / "scripts/h.py", "")
+    _write(tmp_path / "lib/h.py", "")
+    _write(tmp_path / "scripts/maybe.py", _LIB + "if len(sys.argv) > 1:\n    import h\nsys.path.insert(0, LIB)\nimport h\n")
+    _write(tmp_path / "scripts/arm.py", _LIB + "import os\nsys.path.insert(0, LIB if sys.argv else os.getcwd())\nimport h\n")
+    links = [l for l in build_graph(tmp_path)["links"] if l.get("relation") == "imports"]
+    flag = {(l["source"], l["target"]): l.get("dynamic_path", False) for l in links}
+    assert flag[("module:scripts/maybe.py", "module:lib/h.py")] is True
+    assert flag[("module:scripts/arm.py", "module:scripts/h.py")] is True
 
 
 def test_python_handler_names_and_unevaluated_annotations(tmp_path):
