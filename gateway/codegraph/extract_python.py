@@ -54,8 +54,9 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
 
     def _imp(target, dynamic=False):  # one import edge (module:<rel> first-party, else extmodule:<name>)
         e = {"source": mod, "target": target, "relation": "imports", "confidence": "EXTRACTED"}
-        if dynamic and target.startswith("module:"):
+        if dynamic and target.partition(":")[2].split(".")[0] not in pyimport.STDLIB:
             e["dynamic_path"] = True  # the search path depends on run-time order; best effort
+            # (an external target may be a file the run-time path reaches; the stdlib is not flagged)
         edges.append(e)
 
     # Callers: each top-level function and method (nested defs and lambdas belong to them), the

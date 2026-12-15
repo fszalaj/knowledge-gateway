@@ -219,7 +219,8 @@ whose search path depends on run-time order (a file that edits `sys.path` condit
 in a function, with an unknown path or from a conditionally assigned name, or an import in a
 function defined before a module-level edit and not called from module code, or an import whose
 first load may come from an import that does not always run) is resolved best
-effort and its edge carries `dynamic_path: true`. Names follow source order within a scope (a call
+effort and its edge carries `dynamic_path: true`, also when the target is external (a path known
+only at run time may hold it), except for the standard library. Names follow source order within a scope (a call
 sees the binding above it; a nested function sees the module's binding when module code first calls
 it, or the module's last unconditional one; `g = f` aliases are followed).
 

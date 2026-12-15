@@ -643,9 +643,13 @@ def test_python_imports_with_run_time_paths_are_flagged(tmp_path):
            "import sys\nimport k\n"
            "def setup(p):\n    sys.path.insert(0, p)\n"
            "def g():\n    import h\n")
-    _write(tmp_path / "scripts/plain.py", "import k\n")
+    _write(tmp_path / "scripts/plain.py", "import k\nimport absent_pkg\n")
+    _write(tmp_path / "scripts/ext.py", "import sys, os\nsys.path.insert(0, os.environ['X'])\nimport absent_pkg\n")
     links = [l for l in build_graph(tmp_path)["links"] if l.get("relation") == "imports"]
     flag = {(l["source"], l["target"]): l.get("dynamic_path", False) for l in links}
+    assert flag[("module:scripts/ext.py", "extmodule:absent_pkg")] is True  # may be a run-time file
+    assert flag[("module:scripts/ext.py", "extmodule:os")] is False
+    assert flag[("module:scripts/plain.py", "extmodule:absent_pkg")] is False
     assert flag[("module:scripts/run.py", "module:scripts/h.py")] is True
     assert flag[("module:scripts/run.py", "module:scripts/k.py")] is True   # the file edits sys.path at run time
     assert flag[("module:scripts/plain.py", "module:scripts/k.py")] is False

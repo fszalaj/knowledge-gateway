@@ -36,7 +36,8 @@ Persistent installations update through their configured updater or an explicit 
   is not a submodule, namespace directories merge across search locations level by level with a
   regular package or module in any location winning, an import that may not run (under `if`, a loop
   or `except`) is not the first load, and an undecided `a if c else b` with an unknown arm is unknown.
-  Imports whose search path depends on run-time order carry `dynamic_path: true`. Sources with a UTF-8
+  Imports whose search path depends on run-time order carry `dynamic_path: true` (external targets
+  too, the standard library aside). Sources with a UTF-8
   byte order mark parse.
 - Python: an `except E as f` name shadows other bindings of `f` inside its handler, and calls in
   annotations of a module with `from __future__ import annotations` are not edges.
