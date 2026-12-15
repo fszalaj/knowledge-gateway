@@ -219,16 +219,25 @@ whose search path depends on run-time order (a file that edits `sys.path` condit
 in a function, with an unknown path or from a conditionally assigned name, or an import in a
 function defined before a module-level edit and not called from module code, or an import whose
 first load may come from an import that does not always run) is resolved best
-effort and its edge carries `dynamic_path: true`, also when the target is external (a path known
-only at run time may hold it), except for the standard library. Names follow source order within a scope (a call
+effort and its edge carries `dynamic_path: true`, whatever the target (a path known only at run
+time may hold an external or standard-library name too). A file is also dynamic when it changes
+`sys.path` in any other way (assignment, slicing, `del`, `extend`, an alias of `sys.path`, `from sys
+import path`, passing it to other code, `site.addsitedir`), inserts at an index whose place
+depends on the interpreter's start-up path (other than 0, 1, -1 or 64 and above), or builds a path
+from a name rebound by `+=`, unpacking, `for`, `with` or `global`. Plain reads (`in`, `len`,
+`print`, `sys.path[0]`, iteration) change nothing. Built-in modules and those Python loads before
+the script (`os`, `io`, `stat`, `site`, ...) are never local files. A top-level function first
+called through another one runs when that one first does. Names follow source order within a scope (a call
 sees the binding above it; a nested function sees the module's binding when module code first calls
 it, or the module's last unconditional one; `g = f` aliases are followed).
 
 Not linked: calls through objects and instances (`obj.method()`, `this.x.f()` across files),
 dependency injection, callbacks passed as arguments, wrappers other than React `forwardRef`/`memo`,
-string-keyed registries and dynamic `import()`. Barrel lookups are computed once per (file, name)
+string-keyed registries and dynamic `import()`, Python names re-exported by `from .x import *`,
+and Python rebinding through `global` or a `def` replaced by a later import in an exporting
+module. Barrel lookups are computed once per (file, name)
 over the strongly connected components of the re-export graph; only a cycle is searched
-path by path, within that cycle alone (bounded).
+path by path, within that cycle alone (bounded per name and per build).
 
 The dedicated passes store names and references, not values: variable, secret, header and
 body values are left out. Import specifiers are kept as written, so a URL import keeps its query

@@ -54,9 +54,8 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
 
     def _imp(target, dynamic=False):  # one import edge (module:<rel> first-party, else extmodule:<name>)
         e = {"source": mod, "target": target, "relation": "imports", "confidence": "EXTRACTED"}
-        if dynamic and target.partition(":")[2].split(".")[0] not in pyimport.STDLIB:
-            e["dynamic_path"] = True  # the search path depends on run-time order; best effort
-            # (an external target may be a file the run-time path reaches; the stdlib is not flagged)
+        if dynamic:  # the search path depends on run-time order; best effort (an external or
+            e["dynamic_path"] = True  # standard-library target may be a file that path reaches)
         edges.append(e)
 
     # Callers: each top-level function and method (nested defs and lambdas belong to them), the
@@ -272,7 +271,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                 for r in resolved:
                     _imp(f"module:{r}", dyn)
             elif n.module:  # unresolved (or no resolver): external top-level, as before
-                _imp(f"extmodule:{n.module.split('.')[0]}")
+                _imp(f"extmodule:{n.module.split('.')[0]}", dyn)
             pkg = resolver.resolve_py_from(rel, n.module, n.level or 0, [], *at) if resolved else []
             pkg = pkg[0] if pkg else None
             for al in n.names:

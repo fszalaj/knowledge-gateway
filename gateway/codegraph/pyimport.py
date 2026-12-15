@@ -19,6 +19,13 @@ import posixpath as pp
 import sys
 
 STDLIB = frozenset(getattr(sys, "stdlib_module_names", ()))
+# Built into the interpreter or loaded before any script runs: no sys.path entry can shadow them.
+FIXED = frozenset(sys.builtin_module_names) | frozenset({
+    "abc", "codecs", "encodings", "genericpath", "io", "ntpath", "os", "posixpath", "site", "stat",
+    "_collections_abc", "_sitebuiltins", "_distutils_hack"})
+_STATIC_INDEX = (0, 1, -1)  # insert indexes whose place is the same in every interpreter layout
+_SAFE_READS = frozenset({"print", "len", "list", "tuple", "set", "sorted", "str", "repr", "any", "all",
+                         "enumerate", "iter", "frozenset", "reversed"})
 _SCRIPT = "<script>"
 END = (1 << 30, 0)  # a position after every statement
 _OUTSIDE = "<outside the repository>"
@@ -41,7 +48,7 @@ def _path_values(node, rel: str, env: dict, files: set = frozenset(), dirs: set 
                 return body | orelse if body and orelse else set()
             return ev(n.body) if decided else ev(n.orelse)
         if isinstance(n, ast.Attribute):
-            return {pp.dirname(v) for v in ev(n.value)} if n.attr == "parent" else set()
+            return {_up(v) for v in ev(n.value)} if n.attr == "parent" else set()
         if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Attribute) and n.value.attr == "parents":
             k = n.slice
             if not (isinstance(k, ast.Constant) and isinstance(k.value, int) and k.value >= 0):
@@ -49,11 +56,8 @@ def _path_values(node, rel: str, env: dict, files: set = frozenset(), dirs: set 
             out = set()
             for v in ev(n.value.value):
                 for _ in range(k.value + 1):
-                    v = pp.dirname(v) if v else None
-                    if v is None:
-                        break
-                if v is not None:
-                    out.add(v)
+                    v = _up(v)
+                out.add(v)
             return out
         if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div):
             if isinstance(n.right, ast.Constant) and isinstance(n.right.value, str):
@@ -67,7 +71,7 @@ def _path_values(node, rel: str, env: dict, files: set = frozenset(), dirs: set 
             if name in ("Path", "PurePath", "str", "fspath", "abspath", "realpath", "normpath") and len(n.args) == 1:
                 return ev(n.args[0])
             if name == "dirname" and len(n.args) == 1:
-                return {pp.dirname(v) for v in ev(n.args[0])}
+                return {_up(v) for v in ev(n.args[0])}
             if name == "join" and n.args and all(
                     isinstance(a, ast.Constant) and isinstance(a.value, str) for a in n.args[1:]):
                 return {pp.join(v, *[a.value for a in n.args[1:]]) for v in ev(n.args[0])}
@@ -82,11 +86,60 @@ def _path_values(node, rel: str, env: dict, files: set = frozenset(), dirs: set 
     return out
 
 
-def _is_path_edit(c) -> bool:
+def _up(v: str) -> str:
+    """The parent directory of a repo-relative path; above the root it leaves the repository."""
+    if v == "" or v == ".." or v.startswith("../") or v.startswith("/"):
+        return "../" + v if v else ".."
+    return pp.dirname(v)
+
+
+def _sys_names(tree) -> set:
+    """Names `sys` is bound to: `sys` and every `import sys as x`."""
+    out = {"sys"}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            out.update(a.asname for a in n.names if a.name == "sys" and a.asname)
+    return out
+
+
+def _is_sys_path(n, names: set) -> bool:
+    return (isinstance(n, ast.Attribute) and n.attr == "path" and isinstance(n.value, ast.Name)
+            and n.value.id in names)
+
+
+def _is_path_edit(c, names: set = frozenset({"sys"})) -> bool:
     return (isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
-            and c.func.attr in ("insert", "append") and isinstance(c.func.value, ast.Attribute)
-            and c.func.value.attr == "path" and isinstance(c.func.value.value, ast.Name)
-            and c.func.value.value.id == "sys")
+            and c.func.attr in ("insert", "append") and _is_sys_path(c.func.value, names))
+
+
+def _other_path_change(tree, names: set, parent: dict) -> bool:
+    """Whether the file can change the search path other than by `sys.path.insert/append`:
+    assignment, slicing, `del`, `extend`/`remove`/`pop`, an alias of `sys.path`, passing it to
+    unknown code, `from sys import path` or `site.addsitedir`. Plain reads do not count."""
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and n.module == "sys" and any(a.name in ("path", "*") for a in n.names):
+            return True
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "addsitedir":
+            return True
+        if not _is_sys_path(n, names):
+            continue
+        up = parent.get(id(n))
+        if isinstance(up, ast.Attribute) and up.attr in ("insert", "append"):
+            if isinstance(parent.get(id(up)), ast.Call) and parent[id(up)].func is up:
+                continue
+        if isinstance(up, ast.Attribute) and up.attr in ("index", "count", "copy"):
+            continue
+        if isinstance(up, ast.Compare):
+            continue
+        if isinstance(up, ast.Subscript) and up.value is n and isinstance(up.ctx, ast.Load):
+            continue
+        if isinstance(up, (ast.For, ast.comprehension)) and up.iter is n:
+            continue
+        if isinstance(up, ast.Call) and n in up.args and isinstance(up.func, ast.Name) \
+                and up.func.id in _SAFE_READS:
+            continue
+        return True
+    return False
 
 
 def _exists_test(test, rel: str, env: dict, files: set, dirs: set, complete: bool = False):
@@ -144,7 +197,8 @@ def _class_owned(tree) -> set:
 
 def first_calls(tree, fn_of: dict) -> dict:
     """id of a top-level function -> position of its first call from module code (also from a
-    decorator, a default value or a class body, which run at import time)."""
+    decorator, a default value or a class body, which run at import time), directly or through
+    other top-level functions that module code calls."""
     by_name = {d.name: id(d) for d in tree.body if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))}
     out: dict = {}
     for st in tree.body:
@@ -159,6 +213,22 @@ def first_calls(tree, fn_of: dict) -> dict:
                         and c.func.id in by_name:
                     at, fid = (c.lineno, c.col_offset), by_name[c.func.id]
                     out[fid] = min(out.get(fid, at), at)
+    # a function called from another one first runs when that one first does
+    inner: dict = {}
+    for c in ast.walk(tree):
+        if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id in by_name \
+                and fn_of.get(id(c)) in by_name.values():
+            inner.setdefault(fn_of[id(c)], set()).add(by_name[c.func.id])
+    changed = True
+    while changed:
+        changed = False
+        for caller, callees in inner.items():
+            if caller not in out:
+                continue
+            for fid in callees:
+                if out[caller] < out.get(fid, END):
+                    out[fid] = out[caller]
+                    changed = True
     return out
 
 
@@ -178,6 +248,11 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
     """
     fn_of = _function_of(tree)
     in_class = _class_owned(tree)
+    parent_of: dict = {}
+    for n in ast.walk(tree):
+        for c in ast.iter_child_nodes(n):
+            parent_of[id(c)] = n
+    names = _sys_names(tree)
     calls = first_calls(tree, fn_of)
     body_stmt = {id(st) for st in tree.body}
     defs: dict = {}
@@ -186,6 +261,17 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
             defs[id(n)] = (n.lineno, n.col_offset)
             if not isinstance(n, ast.Lambda):
                 body_stmt.update(id(st) for st in n.body)
+    rebound: set = set()  # names bound other than by `name = value` (+=, unpacking, for, with, global)
+    for n in ast.walk(tree):
+        if id(n) in in_class:
+            continue
+        if isinstance(n, ast.Global):
+            rebound.update(n.names)
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            up = n
+            if not any(isinstance(a, (ast.Assign, ast.AnnAssign)) and n in getattr(a, "targets", [getattr(a, "target", None)])
+                       for a in [parent_of.get(id(up))]):
+                rebound.add(n.id)
     assigns = []
     for n in ast.walk(tree):
         if id(n) in in_class:
@@ -215,15 +301,12 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
             else:
                 env[name] = got
                 unsure.discard(name)
-        return env, unsure
+        return env, unsure | rebound
 
-    parent: dict = {}
-    for n in ast.walk(tree):
-        for c in ast.iter_child_nodes(n):
-            parent[id(c)] = n
-    ops, dynamic = [], False
+    parent = parent_of
+    ops, dynamic = [], _other_path_change(tree, names, parent)
     for c in ast.walk(tree):
-        if not _is_path_edit(c):
+        if not _is_path_edit(c, names):
             continue
         pos, fn = (c.lineno, c.col_offset), fn_of.get(id(c))
         if c.func.attr == "insert":
@@ -239,6 +322,8 @@ def sys_path_ops(tree, rel: str, files: set = frozenset(), dirs: set = frozenset
             else:
                 dynamic = True
                 continue
+            if index not in _STATIC_INDEX and index < 64:
+                dynamic = True  # its place depends on how many entries this interpreter starts with
         elif len(c.args) == 1:
             index = None
         else:
@@ -318,6 +403,8 @@ def find_module(dotted: str, order, files: set, dirs: set) -> str | None:
     """The file `import dotted` loads under `order`, or None if no tracked file is it."""
     parts = [p for p in dotted.split(".") if p]
     if not parts:
+        return None
+    if parts[0] in FIXED:
         return None
     std = parts[0] in STDLIB
     entries = [d for d, ahead in order if ahead or not std]

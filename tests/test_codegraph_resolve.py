@@ -610,6 +610,18 @@ _CPYTHON_CASES = {
         {"scripts/run.py": _LIB + "import os\nD = LIB if len(sys.argv) > 5 else os.getcwd()\n"
                                   "sys.path.insert(0, D)\nimport h" + _SHOW.format("h")},
         ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+    "a built-in or preloaded module is never a local file": (
+        {"scripts/run.py": "import sys\nimport time, io\nprint(getattr(sys.modules['time'], '__file__', '/builtin'))\n",
+         "scripts/time.py": "", "scripts/io.py": ""},
+        ["scripts/run.py"], "scripts/run.py", "time", "scripts/time.py"),
+    "a function called through another one runs at that call": (
+        {"scripts/run.py": _LIB + "def a():\n    import h\ndef b():\n    a()\nb()\nsys.path.insert(0, LIB)\na()"
+                           + _SHOW.format("h")},
+        ["scripts/run.py"], "scripts/run.py", "h", "lib/h.py"),
+    "a parent above the repository root leaves it": (
+        {"scripts/run.py": "import sys\nfrom pathlib import Path\nD = Path(__file__).resolve().parent.parent.parent\n"
+                           "sys.path.insert(0, str(D))\nimport h" + _SHOW.format("h"), "h.py": "f = 1\n"},
+        ["scripts/run.py"], "scripts/run.py", "h", "h.py"),
     "an import that does not run does not load the module": (
         {"scripts/run.py": _LIB + "if False:\n    import pk\nsys.path.insert(0, LIB)\nimport pk.sub" + _SHOW.format("pk.sub"),
          "scripts/pk/__init__.py": "", "scripts/pk/sub.py": "f = 1\n",
@@ -644,11 +656,12 @@ def test_python_imports_with_run_time_paths_are_flagged(tmp_path):
            "def setup(p):\n    sys.path.insert(0, p)\n"
            "def g():\n    import h\n")
     _write(tmp_path / "scripts/plain.py", "import k\nimport absent_pkg\n")
-    _write(tmp_path / "scripts/ext.py", "import sys, os\nsys.path.insert(0, os.environ['X'])\nimport absent_pkg\n")
+    _write(tmp_path / "scripts/ext.py", "import sys, os\nsys.path.insert(0, os.environ['X'])\nimport absent_pkg\nfrom kit2 import f\n")
     links = [l for l in build_graph(tmp_path)["links"] if l.get("relation") == "imports"]
     flag = {(l["source"], l["target"]): l.get("dynamic_path", False) for l in links}
     assert flag[("module:scripts/ext.py", "extmodule:absent_pkg")] is True  # may be a run-time file
-    assert flag[("module:scripts/ext.py", "extmodule:os")] is False
+    assert flag[("module:scripts/ext.py", "extmodule:os")] is True  # a run-time path may shadow it too
+    assert flag[("module:scripts/ext.py", "extmodule:kit2")] is True  # `from kit2 import f` as well
     assert flag[("module:scripts/plain.py", "extmodule:absent_pkg")] is False
     assert flag[("module:scripts/run.py", "module:scripts/h.py")] is True
     assert flag[("module:scripts/run.py", "module:scripts/k.py")] is True   # the file edits sys.path at run time
@@ -664,6 +677,32 @@ def test_python_possible_loads_and_unknown_arms_are_flagged(tmp_path):
     flag = {(l["source"], l["target"]): l.get("dynamic_path", False) for l in links}
     assert flag[("module:scripts/maybe.py", "module:lib/h.py")] is True
     assert flag[("module:scripts/arm.py", "module:scripts/h.py")] is True
+
+
+@pytest.mark.parametrize("edit", [
+    "sys.path[0:0] = [LIB]", "sys.path += [LIB]", "sys.path.extend([LIB])", "sys.path = [LIB] + sys.path",
+    "del sys.path[0]", "p = sys.path\np.insert(0, LIB)", "from sys import path\npath.insert(0, LIB)",
+    "import site\nsite.addsitedir(LIB)", "sys.path.insert(-3, LIB)", "D = '/x'\nfor D in [LIB]:\n    pass\nsys.path.insert(0, D)",
+])
+def test_python_other_search_path_changes_are_flagged(tmp_path, edit):
+    _write(tmp_path / "scripts/h.py", "")
+    _write(tmp_path / "lib/h.py", "")
+    _write(tmp_path / "scripts/run.py", _LIB + edit + "\nimport h\n")
+    _write(tmp_path / "scripts/reads.py", _LIB + "print(sys.path, len(sys.path), LIB in sys.path, sys.path[0])\n"
+                                         "for p in sys.path:\n    pass\nsys.path.insert(0, LIB)\nimport h\n")
+    links = [l for l in build_graph(tmp_path)["links"] if l.get("relation") == "imports"]
+    flag = {(l["source"], l["target"]): l.get("dynamic_path", False) for l in links}
+    assert any(v for (src, _), v in flag.items() if src == "module:scripts/run.py"), edit
+    assert flag[("module:scripts/reads.py", "module:lib/h.py")] is False  # plain reads change nothing
+
+
+def test_python_aliased_sys_edits_are_followed(tmp_path):
+    _write(tmp_path / "scripts/h.py", "")
+    _write(tmp_path / "lib/h.py", "")
+    _write(tmp_path / "scripts/run.py", _LIB.replace("import sys\n", "import sys as s\n").replace("import sys\n", "")
+           + "s.path.insert(0, LIB)\nimport h\n")
+    imp = _imports(build_graph(tmp_path))
+    assert ("module:scripts/run.py", "module:lib/h.py") in imp
 
 
 def test_python_handler_names_and_unevaluated_annotations(tmp_path):

@@ -56,6 +56,7 @@ _NOT_FOUND = None
 _AMBIGUOUS = object()
 _VALUE = object()  # exported, but not a function definition (a constant, a namespace object)
 _MAX_SCC_STEPS = 200_000  # path-dependent evaluation inside one strongly connected component
+_MAX_CYCLE_STEPS = 2_000_000  # all such evaluations of one build together
 
 
 class _ExportIndex:
@@ -78,6 +79,7 @@ class _ExportIndex:
     def __init__(self, xrefs: dict):
         self.x = xrefs
         self.memo: dict[tuple, object] = {}
+        self.cycle_budget = _MAX_CYCLE_STEPS
 
     def lookup(self, rel: str, name: str):
         hit = self._resolve((rel, name))
@@ -200,14 +202,15 @@ class _ExportIndex:
     def _within(self, start, members: set, plans: dict):
         """The answer for `start` entered from outside its cycle: a depth-first search of the
         component in which a key met again on the path is nothing for that path only. Keys
-        outside the component already have answers. Bounded: a pathological component gives
-        nothing rather than an exponential search."""
+        outside the component already have answers. Bounded per key and per build: a
+        pathological component gives nothing rather than an exponential search."""
         budget = _MAX_SCC_STEPS
         path = {start}
         frames = [[start, self._deps(plans[start]), []]]
         while frames:
             budget -= 1
-            if budget < 0:
+            self.cycle_budget -= 1
+            if budget < 0 or self.cycle_budget < 0:
                 return _NOT_FOUND
             k, deps, found = frames[-1]
             if len(found) < len(deps):
