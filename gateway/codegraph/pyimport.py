@@ -30,8 +30,7 @@ def _path_values(node, rel: str, env: dict, files: set = frozenset(), dirs: set 
     ``__file__``, ``Path(...)``, ``.resolve()``/``.absolute()``, ``.parent``, ``.parents[N]``,
     ``/ 'literal'``, ``str()``/``os.fspath()``, ``os.path.dirname/join/abspath/realpath``,
     assigned names and ``a if c else b`` (one arm when `c` tests a known path, else both, unknown
-    when either is). Values
-    leaving the repository are dropped."""
+    when either is). Values leaving the repository are dropped."""
     def ev(n) -> set:
         if isinstance(n, ast.Name):
             return {rel} if n.id == "__file__" else set(env.get(n.id, ()))
