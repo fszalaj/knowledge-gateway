@@ -7,6 +7,8 @@ Persistent installations update through their configured updater or an explicit 
 
 ## Unreleased
 
+## v0.16.0 - 2026-12-20
+
 ### Added
 - The graph links HTML, CSS and JS/TS components through local stylesheet imports,
   classes, native controls and CSS custom properties. It recognizes CSS Modules,
