@@ -31,6 +31,7 @@ except Exception:  # pragma: no cover - exercised only with the [graph-all] extr
 # extension -> tree-sitter language name. Add an extension/language here; it is
 # data, not code. (.py is handled by the ast pass; .yml/.yaml by the Ansible pass.)
 EXT_LANG = {
+    ".html": "html", ".htm": "html", ".css": "css",
     ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
     ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "tsx",
     ".go": "go", ".rs": "rust", ".java": "java", ".cs": "csharp",
@@ -187,6 +188,14 @@ def _parser(lang):
     if lang not in _PARSERS:
         _PARSERS[lang] = get_parser(lang)
     return _PARSERS[lang]
+
+
+def _parse(lang, src):
+    parser = _parser(lang)
+    try:
+        return _root(parser.parse(src))
+    except TypeError:
+        return _root(parser.parse(src.decode("utf-8", "replace")))
 
 
 def _def_name(n, src):
@@ -512,26 +521,29 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     lang = EXT_LANG.get(path.suffix.lower())
     if not lang:
         return {"nodes": [], "edges": []}
-    try:
-        parser = _parser(lang)
-        src = path.read_bytes()
-        try:
-            tree = parser.parse(src)
-        except TypeError:
-            tree = parser.parse(src.decode("utf-8", "replace"))
-    except Exception:
-        return {"nodes": [], "edges": []}
+    from . import extract_styles
 
     mod = f"module:{rel}"
     nodes = [{"id": mod, "label": rel, "type": "module", "file_type": lang, "source_file": rel}]
+    try:
+        if lang in {"html", "css"} and path.stat().st_size > extract_styles.MAX_BYTES:
+            return {"nodes": [], "edges": []}
+        src = path.read_bytes()
+        root = _parse(lang, src)
+        if lang in {"html", "css"}:
+            return extract_styles.document(rel, lang, root, src, nodes)
+    except Exception:
+        return {"nodes": [], "edges": []}
+
     edges, seen, defs, definitions, calls = [], set(), {}, {}, []
     duplicate_defs = set()
-    root = _root(tree)
     is_js = lang in TS_LANGS
 
     def resolve_js(spec):
+        if spec:
+            spec = extract_styles.import_path(spec)
         hit = resolver.resolve_ts(rel, spec, certain=True) if resolver and spec else None
-        return hit if hit and EXT_LANG.get(Path(hit).suffix.lower()) in TS_LANGS else None
+        return hit if hit and (hit.lower().endswith(".css") or EXT_LANG.get(Path(hit).suffix.lower()) in TS_LANGS) else None
 
     allowed, unsafe, qualified, identifiers = set(), set(), set(), set()
     escaped, extends, with_statement = False, False, False
@@ -539,6 +551,7 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
     if is_js:
         bindings, allowed, declared, alias, reexp, star, dependencies, esm = _js_bindings(
             root, src, resolve_js, path.suffix.lower() in {".mjs", ".mts"})
+        styles = extract_styles.References(bindings)
 
     stack = [(root, mod, False)]
     visited = 0
@@ -582,17 +595,37 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                     duplicate_defs.add(nxt)
         elif k in _IMPORTS or (is_js and k == "export_statement" and _field(n, "source") is not None):
             source = _field(n, "source") if is_js else None
-            specs = [_clean(_text(source, src))] if source is not None else _import_target(n, src)
+            specs = [_text(source, src).strip("'\"")] if source is not None else _import_target(n, src)
             for spec in specs:
+                if is_js:
+                    spec = extract_styles.import_path(spec)
+                    if not spec:
+                        continue
+                    if not spec.lower().endswith(".css"):
+                        spec = _clean(spec)
                 target = resolver.resolve_ts(rel, spec, certain=True) if resolver and is_js else None
-                edges.append({"source": mod, "target": f"module:{target}" if target else f"extmodule:{spec}",
+                if target and target.lower().endswith((".css", ".htm", ".html")):
+                    # The target may be oversized or unparseable. Link only actual modules.
+                    styles.imports.add(f"module:{target}")
+                    continue
+                edges.append({"source": mod, "target": f"module:{target}" if target else f"extmodule:{spec[:120]}",
                               "relation": "imports", "confidence": "EXTRACTED"})
             if not is_js:
                 continue
+        elif is_js and k in {"jsx_attribute", "variable_declarator"}:
+            styles.expression(n, src, container, bindings, allowed)
+        elif is_js and k in {"jsx_opening_element", "jsx_self_closing_element"}:
+            tag = _field(n, "name")
+            if _kind(tag) == "identifier":
+                styles.element(container, _text(tag, src))
+        elif is_js and styles.modules and k in {"member_expression", "subscript_expression"}:
+            styles.member(n, src, container, allowed)
         elif is_js and k == "class_heritage":
             extends |= _has_child(n, "extends", "extends_clause")
         elif k in _CALLS:
             if is_js:
+                if k == "call_expression":
+                    styles.expression(n, src, container, bindings, allowed)
                 ref = _js_call(n, src) if not nonvalue and k in {"call_expression", "new_expression"} else None
                 if ref:
                     receiver, member = ref
@@ -611,6 +644,9 @@ def extract(path: Path, rel: str, resolver=None) -> dict:
                           "confidence": "INFERRED", "confidence_score": 0.8})
 
     frag = {"nodes": nodes, "edges": edges}
+    if is_js:
+        frag["styles"] = styles.references(unsafe, bindings, src)
+        frag["sheets"] = styles.imports
     if not is_js:
         for caller, name, _ in calls:
             call(caller, defs.get(name))

@@ -5,6 +5,14 @@ All notable changes to knowledge-gateway. Consumers track the **PyPI** package
 per-repo re-pin). Every release is also an immutable `vX.Y.Z` tag for pinning/audit.
 Persistent installations update through their configured updater or an explicit reinstall.
 
+## Unreleased
+
+### Added
+- The graph links HTML, CSS and JS/TS components through local stylesheet imports,
+  classes, native controls and CSS custom properties. It recognizes CSS Modules,
+  literal class recipes and selected Tailwind directives. `graph_stats` reports
+  coverage in `styles`.
+
 ## v0.15.0 - 2026-12-15
 
 ### Added

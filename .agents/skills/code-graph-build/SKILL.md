@@ -30,6 +30,8 @@ Use the gateway's deterministic local graph builder. Extraction is AST/tree-sitt
 - Building writes `.graph/<name>.json` and its `<name>.meta.yaml` sidecar inside the selected vault; it does not change the source tree.
 - The sidecar holds no absolute path: it records the source directory's basename, its git revision when there is one, and the snapshot's SHA-256.
 - Do not claim language-level coverage that `graph_stats` does not report.
+- For UI changes verify `styles.files_html`, `styles.files_css` and style-use counts.
+  Restricted builds need `html` and `css` alongside the component languages.
 - A graph can be structurally valid and still incomplete for dynamic imports, reflection, dependency injection, generated code, or runtime-selected configuration.
 - If tree-sitter is unavailable while broad-language coverage is required, install `[graph]` (not `[graph-slim]`) and rebuild.
 

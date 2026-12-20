@@ -20,6 +20,10 @@ Use a validated graph as a navigation aid, then confirm every load-bearing concl
 
 ## Evidence rules
 
+- Trace style changes from `cssvar:<path>:--<name>`, `cssclass:<path>:<name>` and
+  `csselement:<path>:<tag>` through incoming `uses_variable`, `uses_class`,
+  `uses_element` and stylesheet `imports`. Verify dynamic classes, cascade and focus states
+  in the rendered view. Check the `styles` counts in `graph_stats` before assuming coverage.
 - Treat unresolved `extmodule:*` nodes as external or unresolved imports, not confirmed first-party files.
 - Do not infer runtime execution from a static edge.
 - Do not claim completeness for reflection, dynamic imports, dependency injection, generated code, templating, or runtime-selected configuration.
