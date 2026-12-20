@@ -10,8 +10,8 @@ Persistent installations update through their configured updater or an explicit 
 ### Added
 - The graph links HTML, CSS and JS/TS components through local stylesheet imports,
   classes, native controls and CSS custom properties. It recognizes CSS Modules,
-  literal class recipes and selected Tailwind directives. `graph_stats` reports
-  coverage in `styles`.
+  shared root properties, static class variants and selected Tailwind directives.
+  `graph_stats` reports coverage in `styles`.
 
 ## v0.15.0 - 2026-12-15
 

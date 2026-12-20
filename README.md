@@ -181,7 +181,7 @@ into structure:
 | Technology | What the graph shows |
 |---|---|
 | Code (Python and about 30 tree-sitter languages) | definitions, imports, calls |
-| HTML, CSS and JSX | local stylesheets, CSS Modules, class and native control selectors, custom properties and their consumers |
+| HTML, CSS and JSX | local stylesheets, CSS Modules, shared custom properties, class variants and native control selectors with their consumers |
 | Ansible | roles, tasks, playbooks, inventories, which hosts a play targets |
 | Docker, Kubernetes, Helm, Bicep | images and stages, resources, charts and values, modules and deployments |
 | CI (GitHub Actions, Jenkins) | workflows, jobs and stages, the scripts they run, what they build and deploy |

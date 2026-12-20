@@ -70,6 +70,61 @@ def _selectors(selectors, src):
             stack.extend((part, False) for part in _named(node))
 
 
+def _root_selector(node, src):
+    """Only a document root, possibly qualified, not a descendant of one."""
+    while _kind(node) in {"attribute_selector", "class_selector", "pseudo_class_selector"}:
+        parts = _named(node)
+        if not parts:
+            return False
+        if _kind(parts[0]) == "class_name":
+            return _kind(node) == "pseudo_class_selector" and _text(parts[0], src) == "root"
+        node = parts[0]
+    return _kind(node) == "tag_name" and _text(node, src).lower() == "html"
+
+
+def _source_directives(root, src, rel, sources):
+    """Mask literal @source at-rules so the CSS grammar sees the next selector.
+    Preserve offsets and skip mentions inside comments and quoted values."""
+    masked = bytearray(src)
+    for node in _walk(root):
+        if _kind(node) != "at_keyword" or _text(node, src) != "@source":
+            continue
+        start = _v(node.start_byte)
+        match = _SOURCE.match(src, start, start + 1024)
+        if not match:
+            continue
+        masked[start:match.end()] = re.sub(rb"[^\r\n]", b" ", match[0])
+        path = posixpath.normpath(posixpath.join(posixpath.dirname(rel), match[2].decode()))
+        if not path.startswith(("/", "../")) and path != ".." and len(sources) < _MAX_SHEETS:
+            sources.add(path)
+    return _parse("css", bytes(masked)) if masked != src else root
+
+
+def _pairs(node, src):
+    if _kind(node) == "object":
+        for pair in _named(node):
+            key = _field(pair, "key")
+            if _kind(pair) == "pair" and _kind(key) in {"property_identifier", "string", "number"}:
+                yield _text(key, src).strip("'\""), _field(pair, "value")
+
+
+def _cva_classes(args, src):
+    """Read class slots only, skipping variant labels and matching conditions."""
+    if args:
+        yield args[0]
+    if len(args) == 2:
+        for key, group in _pairs(args[1], src):
+            if key == "variants":
+                for _, choices in _pairs(group, src):
+                    for _, value in _pairs(choices, src):
+                        yield value
+            elif key == "compoundVariants" and _kind(group) == "array":
+                for rule in _named(group):
+                    for attr, value in _pairs(rule, src):
+                        if attr in {"class", "className"}:
+                            yield value
+
+
 def _local(rel, spec):
     """Resolve lexically. A target must also be a parsed file in this build."""
     spec = spec.strip().split("?", 1)[0].split("#", 1)[0]
@@ -125,6 +180,12 @@ class References:
                 break
             if _NAME.fullmatch(token):
                 self.uses.add((owner, "cssclass", token, ""))
+            elif "]:" in token and "[" in token:
+                suffix = token.rpartition("]:")[2]
+                if _NAME.fullmatch(suffix):
+                    self.uses.add((owner, "utility", suffix.rsplit(":", 1)[-1], ""))
+                elif "var(" in suffix:
+                    self.variables(owner, suffix)
             elif "var(" in token:
                 self.variables(owner, token)
 
@@ -160,8 +221,10 @@ class References:
             func = _field(node, "function")
             if _kind(func) != "identifier" or _text(func, src) not in _HELPERS:
                 return
-            attribute = "className"
-            stack = [_field(node, "arguments")]
+            attribute = _text(func, src)
+            stack = [arg for arg in _named(_field(node, "arguments")) if _kind(arg) != "comment"]
+            if attribute == "cva":
+                stack = list(_cva_classes(stack, src))
         while stack and len(self.uses) + len(self.members) + len(self.strings) < _MAX_REFS:
             value = stack.pop()
             kind = _kind(value)
@@ -193,6 +256,9 @@ class References:
                     self.strings.add((name, owner))
             elif kind == "object" and attribute == "style":
                 stack.extend(_field(pair, "value") for pair in _named(value) if _kind(pair) == "pair")
+            elif kind == "object" and attribute in {"cn", "clsx", "classNames"}:
+                for key, _ in _pairs(value, src):
+                    self.classes(owner, key)
             elif kind == "ternary_expression":
                 stack.extend((_field(value, "consequence"), _field(value, "alternative")))
             elif kind == "binary_expression" and _kind(_field(value, "operator")) == "&&":
@@ -213,6 +279,8 @@ def document(rel, lang, root, src, nodes):
     sheets, seen, utilities, sources = set(), set(), set(), set()
     refs = References()
     edges = []
+    exports = set()
+    global_css = lang == "css" and not rel.lower().endswith(".module.css")
 
     def define(kind, name, line):
         nid = f"{kind}:{rel}:{name}"
@@ -225,11 +293,11 @@ def document(rel, lang, root, src, nodes):
         return nid
 
     def css(tree, raw, start):
-        stack = [(tree, (module,), False)]
+        stack = [(tree, (module,), False, False)]
         visits = 0
         while stack and visits < _MAX_VISIT and len(nodes) < _MAX_NODES:
             visits += 1
-            node, owners, theme = stack.pop()
+            node, owners, theme, at_root = stack.pop()
             kind = _kind(node)
             line = start + _row(node)
             if kind == "import_statement":
@@ -240,23 +308,17 @@ def document(rel, lang, root, src, nodes):
             children = _named(node)
             if kind == "rule_set":
                 classes = []
+                at_root = False
                 for selectors in children:
                     if _kind(selectors) != "selectors":
                         continue
+                    at_root = any(_root_selector(part, raw) for part in _named(selectors))
                     for typ, name, row in _selectors(selectors, raw):
                         if len(classes) >= 64 or len(nodes) >= _MAX_NODES:
                             break
                         classes.append(define(typ, name, start + row))
                 owners = tuple(classes) or owners
                 children = [c for c in children if _kind(c) == "block"]
-            elif kind == "at_keyword" and _text(node, raw) == "@source":
-                # The grammar may end this Tailwind directive at the at-keyword.
-                start_byte = _v(node.start_byte)
-                match = _SOURCE.match(raw, start_byte, start_byte + 1024)
-                if match and not match[2].startswith(b"/"):
-                    path = posixpath.normpath(posixpath.join(posixpath.dirname(rel), match[2].decode()))
-                    if path != ".." and not path.startswith("../"):
-                        sources.add(path)
             elif kind == "at_rule" and children:
                 keyword = _text(children[0], raw)
                 if keyword == "@theme":
@@ -273,6 +335,8 @@ def document(rel, lang, root, src, nodes):
                 name = _text(children[0], raw)
                 if _PROPERTY.fullmatch(name):
                     owners = (define("cssvar", name, line),)
+                    if global_css and (at_root or theme):
+                        exports.add(owners[0])
                     if theme:
                         utilities.add(owners[0])
             elif kind == "call_expression" and len(children) >= 2 and _text(children[0], raw) == "var":
@@ -281,9 +345,11 @@ def document(rel, lang, root, src, nodes):
                     for owner in owners:
                         if len(refs.uses) < _MAX_REFS:
                             refs.uses.add((owner, "cssvar", name, ""))
-            stack.extend((child, owners, theme) for child in reversed(children))
+            stack.extend((child, owners, theme, at_root) for child in reversed(children))
 
     if lang == "css":
+        if global_css and b"@source" in src:
+            root = _source_directives(root, src, rel, sources)
         css(root, src, 1)
     else:
         base_url = False
@@ -317,7 +383,55 @@ def document(rel, lang, root, src, nodes):
         if base_url:
             sheets.clear()
     return {"nodes": nodes, "edges": edges, "sheets": sheets, "sources": sources,
-            "utilities": utilities, "styles": refs.uses}
+            "utilities": utilities, "styles": refs.uses, "exported_vars": exports}
+
+
+def _scan_sources(source, scans):
+    """Reject an oversized scan instead of picking an arbitrary subset of sheets."""
+    path = source.removeprefix("module:")
+    found = set()
+    while scans:
+        sheets = scans.get(path, ())
+        if len(sheets) > _MAX_SHEETS:
+            return ()
+        found.update(sheets)
+        if len(found) > _MAX_SHEETS:
+            return ()
+        if path == ".":
+            break
+        path = path.rpartition("/")[0] or "."
+    return found
+
+
+def _variable_scopes(files, sheets, imports, visible, scanned):
+    """Share only exported properties inside a common stylesheet or entry point.
+
+    Do not feed this back into visibility: a shared sheet must not make unrelated
+    bundles see each other's classes, private declarations or transitive peers.
+    """
+    providers = {sheet for sheet in sheets if files[sheet]["exported_vars"]}
+    scopes, overflow = defaultdict(set), set()
+    for source in files:
+        scope = visible[source]
+        supplied = scope & providers
+        if not supplied and len(scope) < _MAX_SHEETS:
+            continue
+        direct = imports[source] & sheets
+        consumers = {source} | direct
+        if source in sheets:
+            consumers.update(scope)
+            consumers.update(scanned.get(source, ()))
+        else:
+            for sheet in direct:
+                consumers.update(visible[sheet])
+        for target in consumers:
+            if target in overflow:
+                continue
+            scopes[target].update(supplied)
+            if len(scope) >= _MAX_SHEETS or len(scopes[target]) > _MAX_SHEETS:
+                scopes.pop(target)
+                overflow.add(target)
+    return scopes
 
 
 def link(fragments):
@@ -329,6 +443,7 @@ def link(fragments):
     if not sheets:
         return
     imports, flow, scans = defaultdict(set), defaultdict(set), defaultdict(set)
+    scanned = defaultdict(set)
     visible = defaultdict(set)
     queue = deque()
     for source, frag in files.items():
@@ -349,14 +464,14 @@ def link(fragments):
                 flow[source].add(target)
     # Literal @source paths identify the files scanned by that stylesheet even
     # when a framework wires pages into a layout without a JS import edge.
-    for source in files.keys() - sheets:
-        path = source.removeprefix("module:")
-        while path:
-            for sheet in scans.get(path, ()):
+    for source in files:
+        if source in sheets and files[source]["nodes"][0]["file_type"] != "css":
+            continue
+        for sheet in _scan_sources(source, scans):
+            if source in sheets:
+                scanned[sheet].add(source)
+            else:
                 flow[sheet].add(source)
-            path = posixpath.dirname(path)
-        for sheet in scans.get(".", ()):
-            flow[sheet].add(source)
     while queue:
         source, sheet = queue.popleft()
         if sheet in visible[source] or len(visible[source]) >= _MAX_SHEETS:
@@ -364,27 +479,31 @@ def link(fragments):
         visible[source].add(sheet)
         queue.extend((child, sheet) for child in sorted(flow[source]))
 
-    definitions, utilities = defaultdict(dict), defaultdict(dict)
+    scopes = _variable_scopes(files, sheets, imports, visible, scanned)
+    definitions, utilities, exported = defaultdict(dict), defaultdict(dict), defaultdict(set)
     for source in sheets:
         for node in files[source]["nodes"][1:]:
             key = node["type"], node["label"]
             definitions[key][source] = node["id"]
             if node["id"] in files[source]["utilities"]:
                 utilities[node["label"].removeprefix("--")][source] = node["id"]
+            if node["id"] in files[source]["exported_vars"]:
+                exported[node["label"]].add(source)
     for source, frag in files.items():
         emitted = 0
         for owner, kind, name, direct in sorted(frag["styles"]):
             scope = {direct} & imports[source] if direct else visible[source]
             candidates = definitions.get((kind, name), {})
-            matches = scope.intersection(candidates)
-            if not matches and not direct and kind == "cssclass":
+            if kind == "cssvar":
+                matches = {source} if source in candidates else set()
+                inherited = scopes.get(source, set()).intersection(exported.get(name, ())) - matches
+                if len(inherited) == 1:
+                    matches.update(inherited)
+            else:
+                matches = scope.intersection(candidates)
+            if not matches and not direct and kind in {"cssclass", "utility"}:
                 candidates = utilities.get(name.rsplit(":", 1)[-1], {})
                 matches = scope.intersection(candidates)
-            if not matches and source in sheets and kind == "cssvar":
-                # The importing sheet can define a custom property used by its dependency.
-                parents = [sheet for sheet in candidates if source in visible[sheet]]
-                if len(parents) == 1:
-                    matches.update(parents)
             for sheet in sorted(matches):
                 if emitted >= _MAX_REFS:
                     break

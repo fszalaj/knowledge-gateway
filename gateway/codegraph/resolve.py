@@ -178,6 +178,9 @@ class ImportResolver:
                 break  # only one jsext can match
         if rel in self._ts_files:
             yield rel
+        if rel.lower().endswith(".css"):
+            # A sibling .css.d.ts describes the sheet but never supplies its styles.
+            return
         for e in _TS_EXTS:
             if rel + e in self._ts_files:
                 yield rel + e

@@ -178,6 +178,137 @@ def test_source_scope_and_custom_properties_supplied_by_importer(tmp_path):
     }
 
 
+def test_sibling_styles_share_only_unambiguous_root_properties(tmp_path):
+    _write(tmp_path, {
+        "page.html": '<link rel=stylesheet href="site.css">',
+        "site.css": '@import "tokens.css"; @import "controls.css";',
+        "tokens.css": """:root[data-mode] { --ink: blue; }
+        html { --frame: red; } :root .private { --private: green; }""",
+        "controls.css": """.action { color:var(--ink); outline-color:var(--frame);
+        background:var(--private); }""",
+        "second.css": '@import "controls.css"; @import "separate.css";',
+        "separate.css": ".separate { color: var(--ink); }",
+        "other/tokens.css": ":root { --ink: black; --private: red; }",
+        "other/controls.css": ".action { color:var(--ink); }",
+    })
+    g = build_graph(tmp_path)
+    assert _edges(g, "uses_variable") == {
+        ("cssclass:controls.css:action", "cssvar:tokens.css:--ink"): "INFERRED",
+        ("cssclass:controls.css:action", "cssvar:tokens.css:--frame"): "INFERRED",
+    }
+
+
+def test_modules_consume_but_do_not_export_global_tokens(tmp_path):
+    _write(tmp_path, {
+        "main.ts": "import './site.css'; import { Button } from './Button';",
+        "site.css": '@import "tokens.css"; :root { --frame: red; }',
+        "tokens.css": ":root { --ink: blue; } .private { --local: red; }",
+        "Button.tsx": """import styles from './a.module.css'
+        import './b.module.css'
+        export const Button = () => <button className={styles.item} />""",
+        "a.module.css": """.item { color:var(--ink); outline-color:var(--frame);
+        border-color:var(--local); background:var(--private); }""",
+        "a.module.css.d.ts": "declare const styles: { item: string }; export default styles;",
+        "b.module.css": ":root { --private: true; } .item {}",
+        "other.ts": "import './missing.module.css';",
+        "missing.module.css.d.ts": "export default {};",
+    })
+    g = build_graph(tmp_path)
+    assert ("module:Button.tsx", "module:a.module.css") in _edges(g, "imports")
+    assert ("module:other.ts", "module:missing.module.css.d.ts") not in _edges(g, "imports")
+    assert _edges(g, "uses_class") == {
+        ("tsx:Button.tsx:Button#L3", "cssclass:a.module.css:item"): "EXTRACTED",
+    }
+    assert _edges(g, "uses_variable") == {
+        ("cssclass:a.module.css:item", "cssvar:tokens.css:--ink"): "INFERRED",
+        ("cssclass:a.module.css:item", "cssvar:site.css:--frame"): "INFERRED",
+    }
+
+
+def test_literal_source_scope_global_tokens_and_local_overrides(tmp_path):
+    _write(tmp_path, {
+        "app/globals.css": """/* @source "../other"; */ @source "../ui"; @import "./tokens.css";
+        @theme { --shadow-1: none; } @layer base { :root { --ink: blue; } }""",
+        "app/tokens.css": ":root { --frame: blue; }",
+        "ui/card.module.css": """.item { --ink:red; color:var(--ink);
+            box-shadow:var(--shadow-1); border-color:var(--frame) }""",
+        "other/card.module.css": ".item { color:var(--ink); }",
+        "ui/shared.module.css": ".item { color:var(--shared); }",
+        "a.ts": "import './dark.css'; import './ui/shared.module.css'",
+        "b.ts": "import './light.css'; import './ui/shared.module.css'",
+        "dark.css": ":root { --shared:black; }",
+        "light.css": ":root { --shared:white; }",
+    })
+    g = build_graph(tmp_path)
+    item = "cssclass:ui/card.module.css:item"
+    assert _edges(g, "uses_variable") == {
+        (item, "cssvar:ui/card.module.css:--ink"): "EXTRACTED",
+        (item, "cssvar:app/globals.css:--ink"): "INFERRED",
+        (item, "cssvar:app/globals.css:--shadow-1"): "INFERRED",
+        (item, "cssvar:app/tokens.css:--frame"): "INFERRED",
+    }
+    assert g == build_graph(tmp_path)
+
+
+def test_excess_global_sheets_skip_inference_but_keep_local_tokens(tmp_path, monkeypatch):
+    from gateway.codegraph import extract_styles
+    monkeypatch.setattr(extract_styles, "_MAX_SHEETS", 2)
+    _write(tmp_path, {
+        "app.ts": "import './a.css'; import './b.css'; import './c.css'; import './x.module.css';",
+        "a.css": ":root { --ink: blue; }",
+        "b.css": ":root { --shade: grey; }",
+        "c.css": ":root { --ink: black; }",
+        "x.module.css": ".x { --local: white; color: var(--ink); background: var(--local); }",
+    })
+    g = build_graph(tmp_path)
+    assert _edges(g, "uses_variable") == {
+        ("cssclass:x.module.css:x", "cssvar:x.module.css:--local"): "EXTRACTED",
+    }
+    assert g == build_graph(tmp_path)
+
+
+def test_excess_scan_roots_do_not_select_an_arbitrary_subset(tmp_path, monkeypatch):
+    from gateway.codegraph import extract_styles
+    monkeypatch.setattr(extract_styles, "_MAX_SHEETS", 2)
+    _write(tmp_path, {
+        "a.css": '@source "."; .action {}',
+        "b.css": '@source "./ui"; .action {}',
+        "c.css": '@source "./ui"; .action {}',
+        "ui/button.jsx": 'const Button = () => <button className="action" />',
+    })
+    assert not _edges(build_graph(tmp_path), "uses_class")
+
+
+def test_class_helpers_select_only_static_variants_and_class_keys(tmp_path):
+    _write(tmp_path, {
+        "base.css": """@source "./ui"; @utility control-edge { outline: none; }
+        @theme { --shadow-1:none; } .base {} .secondary {} .special {} .compound {}
+        .press {} .link {} .bad {} .ordinary {}""",
+        "ui/card.ts": """const card = cva('base', {
+          variants: { type: { one: 'secondary shadow-1 has-[>a:focus-visible]:control-edge' } },
+          defaultVariants: { type:'bad' },
+          compoundVariants: [{ type: 'bad', class: ['compound'] }, { className:'special' }]
+        })""",
+        "ui/field.ts": """clsx({ press: yes, 'link': 'bad', [unknown]: 'bad' })""",
+        "ui/label.ts": """cn('has-[:focus-visible]:control-edge has-[PRIVATE]:ordinary')""",
+        "ui/form.ts": """classNames('has-[input:focus-visible]:control-edge')""",
+    })
+    g = build_graph(tmp_path)
+    assert "PRIVATE" not in json.dumps(g)
+    assert set(_edges(g, "uses_class")) == {
+        (f"module:ui/{file}.ts", f"cssclass:base.css:{name}")
+        for file, names in {
+            "card": ("base", "secondary", "special", "compound", "control-edge"),
+            "field": ("press", "link"),
+            "form": ("control-edge",),
+            "label": ("control-edge",),
+        }.items() for name in names
+    }
+    assert _edges(g, "uses_variable") == {
+        ("module:ui/card.ts", "cssvar:base.css:--shadow-1"): "INFERRED",
+    }
+
+
 def test_class_recipes_and_literal_template_segments(tmp_path):
     _write(tmp_path, {
         "controls.css": ".field {} .press {} .link {} .bad {} .partial {} .dynamic {}",

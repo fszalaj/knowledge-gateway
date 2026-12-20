@@ -59,15 +59,21 @@ Also follow incoming stylesheet imports. A page may inherit a rule without menti
 its class in markup. The graph records the first definition line for a name in a sheet.
 
 The parser reads stylesheet links, `@import`, inline CSS and `var()` references, including
-fallbacks. It matches literal JSX classes, static parts of templates, common class helpers,
-named class recipes and CSS Module members. A default or namespace import can bind
+fallbacks. It matches literal JSX classes, static parts of templates, named class recipes,
+static object keys in `clsx`, `classNames` and `cn`, and class slots in `cva` variants
+and compound variants. A default or namespace import can bind
 `styles.card` or `styles["card"]` to a specific `.module.css` file. Explicit imports,
 definitions, local variable reads and direct CSS Module members are `EXTRACTED`.
 
 Other matches are `INFERRED`. Global styles follow local stylesheet and JS imports.
-An importing sheet can supply a missing custom property when there is one candidate.
+Stylesheets in one import bundle can share properties declared on `:root`, `html` or
+in `@theme`. CSS Modules can consume those properties and keep their own declarations
+private. The graph keeps local references and reports a potential inherited reference
+only when one external definition is in scope. It skips ambiguous or saturated scopes.
 Literal Tailwind `@source` paths also identify consumers. The graph recognizes named
 `@utility` rules, simple `@apply` lists and utilities matching `@theme` names.
+For a bracket variant such as `has-[input:focus-visible]:edge`, only the final
+utility name participates in lookup.
 For native controls it recognizes unqualified tags such as `button` or `:where(input,
 select)`. A qualified selector such as `.card button` does not apply to every button.
 
