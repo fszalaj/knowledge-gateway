@@ -14,7 +14,7 @@ def _git(repo_root, *args, env=None, timeout: int = 30) -> str:
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        text=True, encoding="utf-8", errors="replace",  # not the locale's, cp125x on Windows
         env={**(env or os.environ), "GIT_LITERAL_PATHSPECS": "1"},
     )
     try:

@@ -46,7 +46,8 @@ def _git(source: Path, *args: str, timeout: int = 30) -> str | None:
     """Probe a source tree. None when git is absent, failed, or had to be stopped."""
     try:
         proc = subprocess.Popen(["git", "-C", str(source), *args],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace")
     except OSError:  # git is not installed
         return None
     try:
