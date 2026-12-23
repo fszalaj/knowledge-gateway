@@ -12,11 +12,11 @@ Use the vault as the first source of durable project context. This is a read-onl
 1. Call `list_vaults` and select the relevant vault.
 2. Call `list_notes` at the vault root. Prefer an overview, index, map of content, current-context note, or repository-specific instructions when present.
 3. Narrow the search with:
-   - `search` for literal or regex content;
+   - `search` for words in any order, or one regex pattern (durable notes come before the log);
    - `query_notes` for frontmatter `type` or `tag`;
    - `backlinks` to find notes that reference a page;
    - `list_tags` to discover the vault taxonomy.
-4. Read the smallest set of load-bearing notes with `read_note`.
+4. Read the smallest set of load-bearing notes with `read_note`. Read a large note in parts with `offset` and `limit`, starting at the line `search` reported.
 5. Reconcile dates, status, superseding decisions, and links. Prefer active/current notes over archived or explicitly stale content.
 6. When the documented state may be stale, check live evidence such as Git history, the issue tracker, or the deployment before relying on it, and use the project's code graph (`code-graph-explore`) for structural source questions. Distinguish documented decisions, current observations, and inference.
 7. Answer with traceable references using vault-relative paths or `[[wikilinks]]`.

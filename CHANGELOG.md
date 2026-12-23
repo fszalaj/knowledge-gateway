@@ -5,6 +5,28 @@ All notable changes to knowledge-gateway. Consumers track the **PyPI** package
 per-repo re-pin). Every release is also an immutable `vX.Y.Z` tag for pinning/audit.
 Persistent installations update through their configured updater or an explicit reinstall.
 
+## v0.16.0 - 2026-12-23
+
+### Added
+- `read_note` takes `offset` and `limit` to read a large note in parts. A part starts with a line
+  that names the range and the next `offset`. Without them it returns the whole raw note as before.
+
+### Changed
+- `search` with several words finds them in any order and letter case, also on different lines of
+  one note. It used to match the exact phrase only. Lines with the phrase still come first.
+- `search` returns durable notes before `log` and `hot` pages and in a stable order.
+- `search` and `backlinks` cut lines over 300 characters around the match.
+- Server instructions describe only the tools the server exposes, also when a wrapper removes some.
+- `list_tags` leaves out hex colours such as `#fff`.
+
+### Fixed
+- `search`, `backlinks` and `list_tags` skip excluded directories at any depth and whatever the
+  working directory is, and hidden files such as `.draft.md`. They could return notes that
+  `read_note` refuses to open.
+
+### Documentation
+- README: requirements, searching, reading in parts, read-only access, update, check and rollback.
+
 ## v0.15.0 - 2026-12-15
 
 ### Added

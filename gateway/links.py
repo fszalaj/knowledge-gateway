@@ -17,6 +17,6 @@ def backlinks(root: Path, note: str, *, limit: int = 200) -> list[dict]:
     way) with or without a trailing .md."""
     stem = re.escape(_stem(note))
     pattern = rf"\[\[{stem}(\.md)?(\]|\||#|\^)"
-    hits = ripgrep(root, pattern, regex=True, limit=limit, ignore_case=True)
+    hits = ripgrep(root, pattern, regex=True, limit=limit, ignore_case=True, short=True)
     target = _stem(note).lower()
     return [h for h in hits if _stem(h["file"]).lower() != target]
