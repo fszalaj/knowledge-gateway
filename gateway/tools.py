@@ -16,13 +16,15 @@ import mcp.types as mcp_types
 from . import acl, edits, gitops, links
 from . import tags as tagmod
 from .locks import write_lock
-from .search import ripgrep
+from .search import note_lines, search_notes
 from .vaults import IMAGE_FORMATS, MAX_ATTACHMENT_BYTES, Vault
 from .writes import atomic_write
 from . import convert as convertmod
 from . import graph as graphmod
 
 MAX_NOTE_BYTES = 10 * 1024 * 1024  # read_note guard against a pathological huge file
+PART_LINES = 200  # read_note: lines returned when only `offset` is given
+PART_CHARS = 40_000  # read_note: a part stops at the line that would pass this size
 
 # One note the gateway cannot read must never fail a whole-vault iteration. RuntimeError
 # is in the tuple because that is what Path.resolve() raises for a symlink loop up to
@@ -32,7 +34,7 @@ _UNREADABLE = (OSError, UnicodeDecodeError, RuntimeError)
 # Only the gateway's own deliberate, client-facing failures (by message prefix) are
 # surfaced as ToolError when details are masked; unexpected OS/git errors stay hidden.
 _EXPECTED_PREFIXES = (
-    "not_found:", "exists:", "too_large:", "heading_not_found:", "bad_position:",
+    "not_found:", "exists:", "too_large:", "bad_range:", "heading_not_found:", "bad_position:",
     "bad_message:", "path_escape:", "path_excluded:", "path_hidden:", "not_a_note:",
     "not_an_attachment:", "not_a_canvas:", "canvas_invalid:", "not_convertible:",
     "ambiguous_old_name:", "new_name_taken:", "frontmatter_",
@@ -57,6 +59,24 @@ def _expected_to_tool_error(fn):
                 raise ToolError(str(e)) from e
             raise
     return wrap
+
+
+def _note_part(path: Path, rel: str, offset: int, limit: int) -> str:
+    if offset < 1 or limit < 1:
+        raise ValueError("bad_range: offset and limit start at 1")
+    lines = list(note_lines(path)) or [""]
+    if offset > len(lines):
+        raise ValueError(f"bad_range: {rel} has {len(lines)} lines")
+    part: list[str] = []
+    size = 0
+    for line in lines[offset - 1:offset - 1 + limit]:
+        size += len(line) + 1
+        if part and size > PART_CHARS:
+            break  # always at least one line, however long, so a reader can move on
+        part.append(line)
+    last = offset + len(part) - 1
+    more = f"; continue with offset={last + 1}" if last < len(lines) else ""
+    return "\n".join([f"[lines {offset}-{last} of {len(lines)}{more}]", *part])
 
 
 def _scopes() -> list[str]:
@@ -135,15 +155,21 @@ def register_tools(mcp, vaults: dict[str, Vault], authors: dict | None = None, l
         return v.list_markdown(subdir=subdir, limit=max(1, min(limit, 5000)))
 
     @tool
-    def read_note(vault: str, path: str) -> str:
-        """Read one markdown note's raw content."""
+    def read_note(vault: str, path: str, offset: int | None = None, limit: int | None = None) -> str:
+        """Read one markdown note's raw content. For a large note read a part: `offset` is the
+        first line (1-based, as in search results) and `limit` the number of lines (200 when
+        only offset is given). A part starts with a line like
+        "[lines 1-200 of 8123; continue with offset=201]" and may end early to stay small."""
         v = _vault(vault, write=False)
         target = v.safe_note_path(path)
         if not target.is_file():
             raise FileNotFoundError(f"not_found: {path}")
         if target.stat().st_size > MAX_NOTE_BYTES:
             raise ValueError(f"too_large: {path} is over {MAX_NOTE_BYTES // (1024 * 1024)} MiB")
-        return target.read_text(encoding="utf-8")
+        if offset is None and limit is None:
+            return target.read_text(encoding="utf-8")
+        return _note_part(target, path, 1 if offset is None else offset,
+                          PART_LINES if limit is None else limit)
 
     @tool
     def list_attachments(vault: str, subdir: str | None = None, limit: int = 500) -> list[str]:
@@ -227,9 +253,13 @@ def register_tools(mcp, vaults: dict[str, Vault], authors: dict | None = None, l
 
     @tool
     def search(vault: str, query: str, regex: bool = False, limit: int = 50) -> list[dict]:
-        """Search a vault with ripgrep - literal by default, regex when regex=true."""
+        """Search note text. Several words match in any order and letter case: lines with the
+        exact phrase first, then lines with all words, then notes with all words on different
+        lines. Durable notes come before log and hot pages. regex=true takes one ripgrep
+        pattern matched per line. Long lines are cut around the match; read more with
+        read_note(offset=<line>)."""
         v = _vault(vault, write=False)
-        return ripgrep(v.path, query, regex=regex, limit=limit)
+        return search_notes(v.path, query, regex=regex, limit=limit)
 
     @tool
     def backlinks(vault: str, note: str, limit: int = 200) -> list[dict]:
@@ -239,7 +269,7 @@ def register_tools(mcp, vaults: dict[str, Vault], authors: dict | None = None, l
 
     @tool
     def list_tags(vault: str) -> list[dict]:
-        """List inline #tags in a vault with occurrence counts."""
+        """List inline #tags in a vault with occurrence counts (hex colours are left out)."""
         v = _vault(vault, write=False)
         return tagmod.list_tags(v.path)
 

@@ -51,13 +51,16 @@ flowchart LR
     V <-->|atomic write + scoped commit| G[(git)]
 ```
 
-Both modes run the same tools over the same path guards; they differ in transport, authentication and
-access control, vault loading, and error masking.
+Both modes run the same tools over the same path guards, except `graph_build`, which exists only in
+local mode. They differ in transport, authentication and access control, vault loading, and error
+masking.
 
 ## Quickstart (local mode)
 
 Local mode runs the gateway as a subprocess of your agent, for the repository you have open. It
-needs no tokens and no server. Add this to `.mcp.json` at the repository root:
+needs no tokens and no server. It needs `git`, [uv](https://docs.astral.sh/uv/) and
+[ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) on the `PATH`; search, backlinks and the tag
+list run on ripgrep. Add this to `.mcp.json` at the repository root:
 
 ```jsonc
 {
@@ -84,11 +87,9 @@ Use `knowledge-gateway[all]` in the snippet if you also want conversion.
 **Windows with Smart App Control.** Smart App Control blocks the unsigned Python builds that uv
 downloads and the `knowledge-gateway.exe` launcher it generates ("Smart App Control has blocked part
 of this app"). Install the Python Install Manager from python.org (`winget install --id
-Python.PythonInstallManager -e`, signed by the Python Software Foundation), run `pymanager install 3.14`,
-and start the server through it as a module:
-
-Python 3.15 is not yet supported by all optional dependencies on Windows; use Python 3.14 for
-`[graph]` and `[all]` until their dependencies provide compatible wheels.
+Python.PythonInstallManager -e`, signed by the Python Software Foundation) and run
+`pymanager install 3.14`. Use Python 3.14 there for `[graph]` and `[all]`: their dependencies have no
+Windows wheels for Python 3.15. Start the server through it as a module:
 
 ```jsonc
 "args": ["--python-preference", "system", "--refresh", "--from", "knowledge-gateway[graph]",
@@ -118,7 +119,7 @@ Ask me first:
 - Is it a team vault? If so, which GitHub team (organisation and team slug) does it serve?
 
 The plan covers, in this order:
-1. Prerequisites for this OS: git, gh (signed in) if GitHub is involved, uv, ripgrep and Python
+1. Prerequisites for this OS: git, gh (signed in) if GitHub is involved, uv, ripgrep and
    Python 3.11 or newer. For `[graph]` or `[all]` on Windows, use Python 3.14 until compatible
    wheels are available for Python 3.15. Install the Python Install Manager from python.org
    (`winget install --id Python.PythonInstallManager -e`), then run `pymanager install 3.14`.
@@ -161,7 +162,7 @@ em dashes.
 
 | Purpose | Tools |
 |---|---|
-| Find and read notes | `list_vaults`, `list_notes`, `read_note`, `search` (ripgrep), `backlinks`, `list_tags`, `query_notes` (by frontmatter `type` or tag) |
+| Find and read notes | `list_vaults`, `list_notes`, `read_note`, `search`, `backlinks`, `list_tags`, `query_notes` (by frontmatter `type` or tag) |
 | Edit notes | `write_note`, `patch_note` (insert under a heading or at the top or bottom), `patch_frontmatter`, `delete_note`, `rename_note` (rewrites inbound wikilinks) |
 | Git | `git_status`, `git_commit` |
 | Attachments and canvases | `list_attachments`, `read_attachment`, `list_canvases`, `read_canvas`, `write_canvas` |
@@ -170,6 +171,60 @@ em dashes.
 
 Every edit writes to a temporary file and renames it into place, so a reader never sees half a
 note. Each tool checks that the path it touches stays inside the vault.
+
+### Searching
+
+`search` takes words or, with `regex: true`, one ripgrep pattern that is matched line by line.
+
+- **Several words** match in any order and in any letter case, so `booking reminder` and
+  `reminder booking` find the same notes. Lines with the exact phrase come first, then lines with
+  every word, then notes that hold all the words on different lines (one result per note).
+- **One word** matches as part of a longer word. In lower case it ignores letter case; with a capital
+  letter it matches that case only. The same holds for a pattern.
+- **Order.** Durable notes come before running records, which are `log.md`, `hot.md` and names such
+  as `log-2026.md` or `hot.alice.md`. After that, results sort by path.
+- **Length.** `limit` sets the number of results (50 by default, 1000 at most). A line over 300
+  characters is cut to the text around the match, with `...` at each cut.
+
+Matching is literal: it does not know inflected forms, synonyms or letters typed without their
+diacritics. Search a word stem to cover its endings.
+
+### Reading a large note
+
+`read_note` returns the whole note. For a large one, pass `offset` (the first line, counted from 1) and
+`limit` (the number of lines, 200 when only `offset` is given):
+
+```text
+read_note(vault="wiki", path="log.md", offset=1)
+[lines 1-200 of 8123; continue with offset=201]
+...
+```
+
+The first line of the answer says which part it is and where the next one starts; the last part has no
+`continue`. A part ends early at about 40,000 characters, always between lines. The line numbers
+are the ones `search` reports, so a search result leads straight to its surroundings.
+
+### Read-only access
+
+- **Shared mode:** give the token `write: false`. Every tool that changes a vault then answers
+  `write_forbidden`.
+- **Local mode:** start the gateway from a short script that removes the tools you do not want:
+
+  ```python
+  import asyncio
+  from gateway.server import build_local_server
+
+  KEEP = {"list_vaults", "list_notes", "read_note", "search", "backlinks", "list_tags", "query_notes"}
+  server = build_local_server("./wiki")
+  for tool in asyncio.run(server.list_tools()):
+      if tool.name not in KEEP:
+          server.local_provider.remove_tool(tool.name)
+  server.run(transport="stdio")
+  ```
+
+  Run it with `uvx --from 'knowledge-gateway[graph]' python <script>.py`.
+
+The instructions the server sends to an agent describe only the tools it exposes.
 
 ## Code graph
 
@@ -294,8 +349,7 @@ flowchart LR
 Every request carries the user's token. The gateway maps it to an identity (`sub`), the vaults
 that token may see and whether it may write; any other vault looks the same whether it exists or
 not. Allowed requests then pass the same path guards as local mode, and a commit names the
-requesting user as its author (the committer stays the service identity). Unexpected errors are
-masked, so OS and git details never reach a client.
+requesting user as its author (the committer stays the service identity).
 
 1. Copy `vaults.example.yaml` to `vaults.yaml` and map each vault name to its path. `repo_root`
    and `subdir` scope commits when a vault lives inside a larger repository.
@@ -320,9 +374,6 @@ masked, so OS and git details never reach a client.
      https://gateway.example.com/mcp/ --header "Authorization: Bearer $GW_TOKEN"
    ```
 
-Both modes run the same tools behind the same path checks; they differ only in transport,
-authentication and how much error detail reaches the client.
-
 ## Security model
 
 - No secrets in the repository: `vaults.yaml` and `tokens.yaml` are gitignored and only the
@@ -339,6 +390,28 @@ authentication and how much error detail reaches the client.
 - Commits are scoped to the vault's directory and attributed to the requesting user (shared) or
   your git identity (local).
 
+## Update, check and roll back
+
+How a machine updates depends on how it starts the gateway:
+
+| Installation | Update | Installed version |
+|---|---|---|
+| `uvx --refresh --from 'knowledge-gateway[graph]'` in an MCP configuration | start a new agent session | the `uvx` command below |
+| `uvx --from 'knowledge-gateway[graph]==X.Y.Z'` (pinned) | change the version in the configuration, then start a new session | the version in the configuration |
+| `uv tool install` | `uv tool install --reinstall 'knowledge-gateway[graph]==X.Y.Z'`, with the extras you use, then restart the service or the session | `uv tool list` |
+
+```bash
+uvx --refresh --from 'knowledge-gateway[graph]' python -c 'import gateway; print(gateway.__version__)'
+```
+
+To check a running gateway, call `list_vaults`, then `search` with two words in both orders, then
+`read_note` with `offset: 1` and `limit: 5` on an existing note. For a shared server, a request without a
+token returns `401`.
+
+To roll back, put the previous version from the [release list](https://github.com/fszalaj/knowledge-gateway/releases)
+in the same place, `knowledge-gateway[graph]==X.Y.Z`, and restart. The vault needs no change in either
+direction: the gateway keeps no data of its own in the notes.
+
 ## Release
 
 ```mermaid
@@ -352,8 +425,7 @@ flowchart LR
 Releases go to PyPI. Consumers using `uvx --refresh` get a new release in their next session, and
 servers within a day. A release is cut by bumping the version on `main`; the workflow publishes
 and tags it once CI is green. Every release is also an immutable `vX.Y.Z` tag for pinning.
-The procedure, branch policy and server operations are in [docs/operations.md](docs/operations.md),
-together with a prompt that lets an agent set up local mode for you.
+The procedure, branch policy and server operations are in [docs/operations.md](docs/operations.md).
 
 ## Develop
 

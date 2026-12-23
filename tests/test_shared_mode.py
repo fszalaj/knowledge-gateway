@@ -84,3 +84,12 @@ async def test_commit_is_attributed_to_the_requesting_token(shared):
     repo = vaults["teamwiki"].path
     assert _git(repo, "log", "-1", "--format=%an <%ae>").strip() == "bob <bob@example.com>"
     assert _git(repo, "show", "--name-only", "--format=", "HEAD").split() == ["b.md"]
+
+
+async def test_a_bad_range_reaches_the_client_and_a_foreign_vault_does_not_open(shared):
+    _, build = shared
+    async with Client(build("tok_ro")) as c:
+        with pytest.raises(ToolError, match="bad_range: a.md has 1 lines"):
+            await c.call_tool("read_note", {"vault": "teamwiki", "path": "a.md", "offset": 9})
+        with pytest.raises(ToolError, match="vault_forbidden"):
+            await c.call_tool("read_note", {"vault": "personal", "path": "a.md", "offset": 1})
