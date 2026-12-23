@@ -34,6 +34,8 @@ Use `graph_query`, `graph_neighbors`, `graph_shortest_path`, and `graph_stats`.
 - Do not delete an apparently unused node until text search, configuration, plugin loading, entry points, and tests confirm it is unused.
 - For security boundaries, inspect authorization and path validation manually even when no graph edge exists.
 - For database or infrastructure changes, include forward and rollback/compatibility strategy.
+- For style changes, follow both stylesheet imports and class, property and native
+  control references. Check affected views in a browser, including conditional states.
 
 ## Output template
 

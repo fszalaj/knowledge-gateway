@@ -181,6 +181,7 @@ into structure:
 | Technology | What the graph shows |
 |---|---|
 | Code (Python and about 30 tree-sitter languages) | definitions, imports, calls |
+| HTML, CSS and JSX | local stylesheets, CSS Modules, shared custom properties, class variants and native control selectors with their consumers |
 | Ansible | roles, tasks, playbooks, inventories, which hosts a play targets |
 | Docker, Kubernetes, Helm, Bicep | images and stages, resources, charts and values, modules and deployments |
 | CI (GitHub Actions, Jenkins) | workflows, jobs and stages, the scripts they run, what they build and deploy |
@@ -216,6 +217,11 @@ statements suppress call links for the file. Static method calls require a class
 declaration with plain, unique members and a stable receiver. References to the
 class name inside its body and member writes anywhere in the repository make
 its static calls uncertain. Calls on `this`, `super` and object instances are omitted.
+
+To find views affected by a style change, search for a property such as `--focus-shadow`
+and follow incoming `uses_variable`, `uses_class`, `uses_element` and `imports` links.
+The [style graph](docs/code-graph.md#styles) includes inline styles and static class
+recipes. Check the cascade and interactive states in a browser.
 
 The dedicated passes store names and references, not values: variable, secret, header and
 body values are left out. Import specifiers are kept as written, so a URL import keeps its query

@@ -40,6 +40,49 @@ snapshot's SHA-256 (no absolute paths). `list_graphs` reports the revision and b
 `graph_stats` adds `snapshot_matches`, which is false when the snapshot changed after the sidecar
 was written. A graph is a snapshot; this is how an answer says how old it is.
 
+## Styles
+
+Install `[graph]`. The default build includes `.html`, `.htm` and `.css`. If you restrict
+languages, include `html css javascript typescript tsx` for both sides of component links.
+
+| From | Relation | To |
+|---|---|---|
+| Markup, stylesheet or JS/TS module | `imports` | `module:<path>` for a local stylesheet |
+| Stylesheet or inline style in markup | `defines` | `cssclass:<path>:<name>`, `csselement:<path>:<tag>` or `cssvar:<path>:--<name>` |
+| Markup, component or style rule | `uses_class` | Class selector or utility |
+| Markup or component | `uses_element` | Native control selector |
+| Style rule, property, markup or component | `uses_variable` | Custom property |
+
+For example, find `cssvar:theme.css:--focus-shadow`, then follow incoming links to its
+selectors, the components using those selectors and the pages importing those components.
+Also follow incoming stylesheet imports. A page may inherit a rule without mentioning
+its class in markup. The graph records the first definition line for a name in a sheet.
+
+The parser reads stylesheet links, `@import`, inline CSS and `var()` references, including
+fallbacks. It matches literal JSX classes, static parts of templates, named class recipes,
+static object keys in `clsx`, `classNames` and `cn`, and class slots in `cva` variants
+and compound variants. A default or namespace import can bind
+`styles.card` or `styles["card"]` to a specific `.module.css` file. Explicit imports,
+definitions, local variable reads and direct CSS Module members are `EXTRACTED`.
+
+Other matches are `INFERRED`. Global styles follow local stylesheet and JS imports.
+Stylesheets in one import bundle can share properties declared on `:root`, `html` or
+in `@theme`. CSS Modules can consume those properties and keep their own declarations
+private. The graph keeps local references and reports a potential inherited reference
+only when one external definition is in scope. It skips ambiguous or saturated scopes.
+Literal Tailwind `@source` paths also identify consumers. The graph recognizes named
+`@utility` rules, simple `@apply` lists and utilities matching `@theme` names.
+For a bracket variant such as `has-[input:focus-visible]:edge`, only the final
+utility name participates in lookup.
+For native controls it recognizes unqualified tags such as `button` or `:where(input,
+select)`. A qualified selector such as `.card button` does not apply to every button.
+
+The graph stores declared names and file links. It omits markup text, declaration values,
+unmatched classes and stylesheet URL arguments. HTML and CSS inputs over 2 MiB are skipped.
+The extractor bounds visits, definitions, references and visible sheets per file. It does
+not run a CSS compiler or evaluate URL bases, computed property names, Tailwind globs,
+the cascade, media queries or visual states. Verify the rendered behavior separately.
+
 ## Passes
 
 Python and the tree-sitter languages produce definitions, imports and calls per file. The
@@ -92,6 +135,8 @@ between existing nodes, never new nodes. There is one today:
 
 ## Metadata
 
+- `graph.styles` counts parsed HTML and CSS files, class selectors, native controls,
+  custom properties and distinct pairs for each style-use relation.
 - `graph.passes` maps each dedicated pass to the number of nodes it emitted: `0` means it ran
   and found nothing, `-1` means it raised, its output was dropped and the build went on.
 - `graph.links` maps each post-merge link to the number of node pairs it joined, with the same

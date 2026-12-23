@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import (extract_ansible, extract_appsmith, extract_aspnet, extract_beanstalk,
                extract_bicep, extract_docker, extract_fabric, extract_ghactions, extract_http,
-               extract_jenkins, extract_k8s, extract_manifests, extract_python, resolve,
+               extract_jenkins, extract_k8s, extract_manifests, extract_python, extract_styles, resolve,
                treesitter)
 
 SCHEMA_VERSION = 1
@@ -282,6 +282,10 @@ def build_graph(root, languages: list[str] | None = None,
                     G.add_node(end)
             _merge_edge(G, e)
 
+    # Style names only carry meaning in the context of imported stylesheets.
+    for edge in extract_styles.link(fragments):
+        _merge_edge(G, edge)
+
     # Cross-file calls: joins every file's import bindings to the defs other files expose.
     xrefs = {f["xref"]["rel"]: f["xref"] for f in fragments if f.get("xref")}
     extends = any(x.get("extends") for x in xrefs.values())
@@ -349,6 +353,7 @@ def build_graph(root, languages: list[str] | None = None,
         "links": dict(link_edges),
         # cross-file calls joined through import bindings (0 = none found)
         "calls_cross_file": n_cross,
+        "styles": extract_styles.stats(G),
         "communities": len(communities),
         "node_count": G.number_of_nodes(),
         "edge_count": G.number_of_edges(),
