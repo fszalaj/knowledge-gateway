@@ -77,7 +77,9 @@ def ripgrep(
 
     try:
         proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=root
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=root,
+            # rg writes UTF-8 whatever the locale is, and Windows would decode it as cp125x.
+            text=True, encoding="utf-8", errors="replace",
         )
     except FileNotFoundError as exc:
         raise RuntimeError("ripgrep (rg) is not installed") from exc
@@ -137,6 +139,11 @@ def ripgrep(
     return results
 
 
+def _vault_path(name: str, sep: str = os.sep) -> str:
+    """A path rg printed for the search root ".", as a vault-relative path with "/"."""
+    return name.replace(sep, "/").removeprefix("./")
+
+
 def _files_with(root: Path, pattern: str, *, regex: bool, ignore_case: bool,
                 timeout: float) -> set[str]:
     """Vault-relative notes with at least one match. rg stops reading a file at its first
@@ -161,7 +168,7 @@ def _files_with(root: Path, pattern: str, *, regex: bool, ignore_case: bool,
         except UnicodeDecodeError:  # a filename we cannot name back exactly
             continue
         if name:
-            out.add(name.removeprefix("./").replace(os.sep, "/"))
+            out.add(_vault_path(name))
     return out
 
 

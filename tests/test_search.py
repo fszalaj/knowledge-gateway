@@ -1,7 +1,12 @@
+import ast
+import os
+import subprocess
+import sys
+
 import pytest
 
 from gateway import links, tags
-from gateway.search import ripgrep, search_notes
+from gateway.search import _vault_path, ripgrep, search_notes
 
 
 def test_literal_search_and_raw_excluded(git_vault):
@@ -191,3 +196,27 @@ def test_hidden_notes_are_not_surfaced(git_vault):
     (git_vault / "sub" / ".in.md").write_text("only-hidden two\n")
     assert _rows(git_vault, "only-hidden") == _rows(git_vault, "two only-hidden") == []
     assert "hidden-tag" not in {t["tag"] for t in tags.list_tags(git_vault)}
+
+
+def test_paths_from_a_windows_rg_become_vault_paths():
+    assert _vault_path(".\\system\\Skrzynka.md", "\\") == "system/Skrzynka.md"
+    assert _vault_path("./system/Skrzynka.md", "/") == "system/Skrzynka.md"
+
+
+def test_paths_are_the_same_for_every_kind_of_query(git_vault):
+    (git_vault / "system").mkdir()
+    (git_vault / "system" / "Ops.md").write_text("restart the queue\n")
+    for query, regex in (("restart queue", False), ("restart", False), ("rest.rt", True)):
+        assert _rows(git_vault, query, regex=regex) == [("system/Ops.md", 1)]
+
+
+def test_text_does_not_depend_on_the_system_encoding(git_vault):
+    # Windows with a cp1250 locale; here an ASCII locale with Python's UTF-8 mode off.
+    (git_vault / "Wizyta.md").write_text("termin: właściciel potwierdził\n", encoding="utf-8")
+    code = ("import sys, pathlib; from gateway.search import search_notes; "
+            "print(ascii([h['text'] for q, r in (('termin', False), ('term.n', True)) "
+            "for h in search_notes(pathlib.Path(sys.argv[1]), q, regex=r)]))")
+    env = {**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+    out = subprocess.run([sys.executable, "-c", code, str(git_vault)], env=env,
+                         capture_output=True, text=True, check=True).stdout
+    assert ast.literal_eval(out) == ["termin: właściciel potwierdził"] * 2

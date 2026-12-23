@@ -5,6 +5,15 @@ All notable changes to knowledge-gateway. Consumers track the **PyPI** package
 per-repo re-pin). Every release is also an immutable `vX.Y.Z` tag for pinning/audit.
 Persistent installations update through their configured updater or an explicit reinstall.
 
+## v0.16.1 - 2026-12-23
+
+### Fixed
+- Windows: `search` with several words returns the same paths as every other tool
+  (`system/x.md`, not `./system/x.md`).
+- Windows: `search`, `backlinks` and `list_tags` keep letters outside ASCII and no longer fail with
+  `UnicodeDecodeError` when the system encoding is not UTF-8. Git output, `vaults.yaml` and
+  `tokens.yaml` are read as UTF-8 too.
+
 ## v0.16.0 - 2026-12-23
 
 ### Added

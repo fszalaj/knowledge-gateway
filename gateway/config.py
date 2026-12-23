@@ -28,7 +28,7 @@ def load_vaults(path: Path | None = None) -> dict[str, Vault]:
         raise FileNotFoundError(
             f"vaults config not found: {cfg} - copy vaults.example.yaml to vaults.yaml"
         )
-    data = yaml.safe_load(cfg.read_text()) or {}
+    data = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
     vaults = {
         name: Vault.from_spec(name, spec)
         for name, spec in (data.get("vaults") or {}).items()
@@ -75,5 +75,5 @@ def load_tokens(path: Path | None = None) -> dict:
             raise PermissionError(
                 f"{cfg} is group/world-accessible (mode {mode:#o}); run: chmod 0600 {cfg}"
             )
-    data = yaml.safe_load(cfg.read_text()) or {}
+    data = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
     return data.get("tokens") or {}
