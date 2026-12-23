@@ -171,3 +171,23 @@ def test_a_missing_rg_is_reported(git_vault, monkeypatch):
     for query in ("one", "one two"):
         with pytest.raises(RuntimeError, match="not installed"):
             search_notes(git_vault, query)
+
+
+def test_a_cut_line_shows_the_place_a_regex_matched(git_vault):
+    (git_vault / "Cat.md").write_text("concatenate żółć " + "x" * 800 + " cat here " + "y" * 800 + "\n", encoding="utf-8")
+    text = search_notes(git_vault, r"\bcat\b", regex=True)[0]["text"]
+    assert " cat here " in text and "concatenate" not in text
+
+
+def test_repeated_words_and_outer_spaces(git_vault):
+    (git_vault / "Bye.md").write_text("bye and bye\nBye bye\n")
+    assert _rows(git_vault, "bye bye") == [("Bye.md", 2), ("Bye.md", 1)]
+    assert _rows(git_vault, " and ") == [("Alpha.md", 6), ("Bye.md", 1)]
+
+
+def test_hidden_notes_are_not_surfaced(git_vault):
+    (git_vault / ".draft.md").write_text("only-hidden two #hidden-tag\n")
+    (git_vault / "sub").mkdir()
+    (git_vault / "sub" / ".in.md").write_text("only-hidden two\n")
+    assert _rows(git_vault, "only-hidden") == _rows(git_vault, "two only-hidden") == []
+    assert "hidden-tag" not in {t["tag"] for t in tags.list_tags(git_vault)}

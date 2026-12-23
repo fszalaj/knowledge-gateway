@@ -16,7 +16,7 @@ from .vaults import EXCLUDE_DIRS
 MAX_RESULTS = 1000
 MAX_TEXT = 300  # characters of a matching line returned by the search and backlinks tools
 _MAX_PROBES = 6  # words looked up with rg before the matching notes are scanned
-_FILES_PER_RUN = 200  # keeps the rg command line far below the OS argument limits
+_FILES_PER_RUN = 60  # keeps the rg command line below the Windows limit of 32,767 characters
 # Running records (log.md, log-2026.md, hot.md, hot.<name>.md) repeat what the durable
 # pages say, so search lists them after those pages.
 _RUNNING_RECORD = re.compile(r"(log|hot)([-._ ]?\d{4}.*|\..+)?\.md", re.IGNORECASE)
@@ -26,7 +26,7 @@ def _exclude_globs() -> list[str]:
     """Derived from the single exclusion source on every call, so search never surfaces a
     directory that list_notes hides, including names added to EXCLUDE_DIRS at runtime.
     The globs are relative to rg's working directory: always run rg with cwd=<vault>."""
-    out: list[str] = []
+    out = ["--glob", "!.*"]  # hidden files too: an explicit *.md glob would let them in
     for d in sorted(EXCLUDE_DIRS):
         out += ["--glob", f"!**/{d}/**"]
     return out
@@ -105,9 +105,13 @@ def ripgrep(
                 rel = abs_path.relative_to(root).as_posix()
             except ValueError:
                 rel = path_text
-            text = _rg_text(data["lines"]).rstrip("\r\n")  # display: never None
+            raw = _rg_text(data["lines"])  # display: never None
+            text = raw.rstrip("\r\n")
             if short:
-                text = clip(text, [_rg_text(m["match"]) for m in data["submatches"][:3]])
+                # rg reports byte offsets, which are exact only in a line that is UTF-8.
+                line = raw.encode("utf-8", "surrogatepass")
+                text = clip(text, [(len(line[:m["start"]].decode("utf-8", "ignore")),
+                                    len(_rg_text(m["match"]))) for m in data["submatches"][:3]])
             results.append({"file": rel, "line": data["line_number"], "text": text})
             if len(results) >= limit:
                 break
@@ -165,13 +169,17 @@ def _durable_first(rel: str) -> tuple[bool, str]:
     return _RUNNING_RECORD.fullmatch(rel.rsplit("/", 1)[-1]) is not None, rel
 
 
-def clip(text: str, terms: list[str], *, width: int = MAX_TEXT) -> str:
-    """A long line cut to windows around the first occurrence of each term, with "..."
+def _places(folded: str, terms: list[str]) -> list[tuple[int, int]]:
+    """(position, length) of the first occurrence of each term in a lower-cased line."""
+    return [(at, len(t)) for t in terms if (at := folded.find(t)) >= 0]
+
+
+def clip(text: str, places: list[tuple[int, int]], *, width: int = MAX_TEXT) -> str:
+    """A long line cut to windows around the given (position, length) places, with "..."
     marking every cut. A line within `width` is returned as it is."""
     if len(text) <= width:
         return text
-    low = text.lower()
-    found = sorted({(at, len(t)) for t in terms if (at := low.find(t.lower())) >= 0}) or [(0, 0)]
+    found = sorted(set(places)) or [(0, 0)]
     room = width // len(found)
     spans: list[list[int]] = []
     for at, size in found:
@@ -225,11 +233,11 @@ def _search_words(root: Path, words: list[str], phrase: str, limit: int, deadlin
             rows = exact if is_phrase else same_line
             if len(rows) < limit:
                 rows.append({"file": rel, "line": i + 1,
-                             "text": clip(lines[i], [phrase] if is_phrase else words)})
+                             "text": clip(lines[i], _places(folded[i], [phrase] if is_phrase else low))})
         if not every and len(same_note) < limit:
             count = Counter(i for hit in holds for i in hit)
             best = min(count, key=lambda i: (-count[i], i))  # most words, then first
-            same_note.append({"file": rel, "line": best + 1, "text": clip(lines[best], words)})
+            same_note.append({"file": rel, "line": best + 1, "text": clip(lines[best], _places(folded[best], low))})
     return [row for rows in (*durable, *running) for row in rows][:limit]
 
 
@@ -242,8 +250,11 @@ def search_notes(root: Path, query: str, *, regex: bool = False, limit: int = 50
     limit = max(1, min(limit, MAX_RESULTS))
     deadline = time.monotonic() + timeout
     words = list(dict.fromkeys(query.split()))
-    if not regex and len(words) > 1:
-        return _search_words(root, words, " ".join(query.split()), limit, deadline)
+    if not regex and words:
+        phrase = " ".join(query.split())
+        if len(words) > 1 or phrase != words[0]:
+            return _search_words(root, words, phrase, limit, deadline)
+        query = phrase
     files = sorted(_files_with(root, query, regex=regex, ignore_case=False, timeout=timeout),
                    key=_durable_first)
     results: list[dict] = []

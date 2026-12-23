@@ -186,6 +186,9 @@ note. Each tool checks that the path it touches stays inside the vault.
 - **Length.** `limit` sets the number of results (50 by default, 1000 at most). A line over 300
   characters is cut to the text around the match, with `...` at each cut.
 
+`list_tags` skips hex colours: `#fff`, `#d93025`, and hex-shaped tags right after a colon, quote, backtick,
+bracket or equals sign.
+
 Matching is literal: it does not know inflected forms, synonyms or letters typed without their
 diacritics. Search a word stem to cover its endings.
 

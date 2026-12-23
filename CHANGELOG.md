@@ -21,7 +21,8 @@ Persistent installations update through their configured updater or an explicit 
 
 ### Fixed
 - `search`, `backlinks` and `list_tags` skip excluded directories at any depth and whatever the
-  working directory is. They could return notes that `read_note` refuses to open.
+  working directory is, and hidden files such as `.draft.md`. They could return notes that
+  `read_note` refuses to open.
 
 ### Documentation
 - README: requirements, searching, reading in parts, read-only access, update, check and rollback.

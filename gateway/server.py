@@ -73,8 +73,10 @@ def instructions_for(tools: set[str]) -> str:
 async def _describe_exposed_tools(mcp: FastMCP):
     # Runs when the server starts, after a wrapper has removed the tools it does not want
     # and before the first client handshake reads the instructions.
-    names = {t.name for t in await mcp.list_tools(run_middleware=False)}
-    mcp.instructions = instructions_for(names)
+    # Instructions that a wrapper set itself stay as they are.
+    if mcp.instructions is None:
+        names = {t.name for t in await mcp.list_tools(run_middleware=False)}
+        mcp.instructions = instructions_for(names)
     yield {}
 
 

@@ -46,3 +46,9 @@ async def test_the_http_handshake_carries_the_instructions(git_vault):
         async with Client(url) as c:
             text = c.initialize_result.instructions
     assert "write_note" not in text and "patch_note" in text
+
+
+async def test_instructions_set_by_a_wrapper_are_kept(git_vault):
+    server = build_local_server(str(git_vault))
+    server.instructions = "Ask the librarian."
+    assert (await _handshake(server))[0] == "Ask the librarian."
